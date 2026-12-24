@@ -583,6 +583,67 @@ static void test_linked_image_anchor(void) {
   g_object_unref(buffer);
 }
 
+static void assert_slice(GtkTextBuffer *buffer, const gchar *expected) {
+  GtkTextIter start, end;
+  gtk_text_buffer_get_bounds(buffer, &start, &end);
+  gchar *slice = gtk_text_buffer_get_slice(buffer, &start, &end, FALSE);
+  g_assert_cmpstr(slice, ==, expected);
+  g_free(slice);
+}
+
+static void test_inline_images_flow(void) {
+  GtkTextBuffer *buffer = new_buffer();
+  GtkTextIter iter, end;
+
+  /* Issue #7: consecutive badges separated by soft breaks flow on one line. */
+  markdown_apply_tags(buffer,
+      "[![Build](https://img.shields.io/badge/build-passing-green)](#)\n"
+      "[![License](https://img.shields.io/badge/license-MIT-blue)](#)\n"
+      "[![Version](https://img.shields.io/badge/version-1.0-orange)](#)\n");
+  assert_slice(buffer, "\xEF\xBF\xBC \xEF\xBF\xBC \xEF\xBF\xBC");
+  /* Separating spaces must not inherit the link tag. */
+  g_assert_null(link_at(buffer, 1));
+
+  /* Images mixed inline with text stay on the same line. */
+  markdown_apply_tags(buffer, "text ![icon](x.png) more text");
+  assert_slice(buffer, "text \xEF\xBF\xBC more text");
+
+  /* Consecutive images separated by spaces stay on one line. */
+  markdown_apply_tags(buffer, "![A](a.png) ![B](b.png)");
+  assert_slice(buffer, "\xEF\xBF\xBC \xEF\xBF\xBC");
+
+  /* Explicit hard line break (two trailing spaces) keeps images on separate lines. */
+  markdown_apply_tags(buffer, "![A](a.png)  \n![B](b.png)");
+  assert_slice(buffer, "\xEF\xBF\xBC\n\xEF\xBF\xBC");
+
+  /* Separate paragraphs keep images separated by blank lines. */
+  markdown_apply_tags(buffer, "![A](a.png)\n\n![B](b.png)");
+  assert_slice(buffer, "\xEF\xBF\xBC\n\n\xEF\xBF\xBC");
+
+  /* Image followed by soft break + text keeps caption on next line. */
+  markdown_apply_tags(buffer, "![Photo](photo.png)\nCaption below");
+  assert_slice(buffer, "\xEF\xBF\xBC\nCaption below");
+
+  /* Standalone image followed by a heading still gets paragraph separation. */
+  markdown_apply_tags(buffer, "![Shot](shot.png)\n\n## Next\n");
+  assert_slice(buffer, "\xEF\xBF\xBC\n\nNext\n");
+
+  /* Verify all 3 badge anchors were created with expected metadata. */
+  markdown_apply_tags(buffer,
+      "[![Build](b1.png)](#b1)\n[![License](b2.png)](#b2)\n[![Version](b3.png)](#b3)\n");
+  gtk_text_buffer_get_bounds(buffer, &iter, &end);
+  guint anchor_count = 0;
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ANCHOR_DATA)) {
+      anchor_count++;
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(anchor_count, ==, 3);
+  g_object_unref(buffer);
+}
+
 static void test_table_images_search_index(void) {
   GtkTextBuffer *buffer = new_buffer();
   const gchar *doc =
@@ -777,6 +838,7 @@ int main(int argc, char **argv) {
   g_test_add_func("/markdown/entities/attributes", test_entity_attributes);
   g_test_add_func("/markdown/entities/headings-and-tables", test_entities_in_headings_and_tables);
   g_test_add_func("/markdown/images/linked-anchor", test_linked_image_anchor);
+  g_test_add_func("/markdown/images/inline-flow", test_inline_images_flow);
   g_test_add_func("/markdown/tables/images-search-index", test_table_images_search_index);
   g_test_add_func("/markdown/tables/images-mixed-edge-cases", test_table_images_mixed_and_edge_cases);
   g_test_add_func("/markdown/themes/catalog-and-tags", test_themes_catalog_and_tags);

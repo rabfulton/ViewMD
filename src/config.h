@@ -61,6 +61,7 @@ typedef struct _MarkydConfig {
   gboolean word_wrap;
   gboolean auto_reload;
   gboolean hide_front_matter;
+  gboolean load_remote_images;
 } MarkydConfig;
 
 /* Global config instance */

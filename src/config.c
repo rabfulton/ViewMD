@@ -286,6 +286,7 @@ MarkydConfig *config_new(void) {
   cfg->word_wrap = TRUE;
   cfg->auto_reload = TRUE;
   cfg->hide_front_matter = TRUE;
+  cfg->load_remote_images = FALSE;
 
   return cfg;
 }
@@ -368,6 +369,13 @@ gboolean config_load(MarkydConfig *cfg) {
       cfg->hide_front_matter = hide_front_matter;
     g_clear_error(&error);
   }
+  if (g_key_file_has_key(keyfile, "Markdown", "load_remote_images", NULL)) {
+    gboolean load_remote_images =
+        g_key_file_get_boolean(keyfile, "Markdown", "load_remote_images", &error);
+    if (!error)
+      cfg->load_remote_images = load_remote_images;
+    g_clear_error(&error);
+  }
   if (g_key_file_has_key(keyfile, "Markdown", "h1_color", NULL)) {
     g_free(cfg->h1_color);
     cfg->h1_color =
@@ -430,6 +438,8 @@ gboolean config_save(MarkydConfig *cfg) {
   /* Markdown */
   g_key_file_set_boolean(keyfile, "Markdown", "hide_front_matter",
                          cfg->hide_front_matter);
+  g_key_file_set_boolean(keyfile, "Markdown", "load_remote_images",
+                         cfg->load_remote_images);
   g_key_file_set_string(keyfile, "Markdown", "h1_color", cfg->h1_color);
   g_key_file_set_string(keyfile, "Markdown", "h2_color", cfg->h2_color);
   g_key_file_set_string(keyfile, "Markdown", "h3_color", cfg->h3_color);

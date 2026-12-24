@@ -115,6 +115,8 @@ typedef struct {
   guint image_depth;
   gchar *image_src;
   GString *image_alt;
+  gboolean last_output_was_image;
+  gint image_softbr_offset;
   GArray *code_blocks; /* CodeBlockRange */
   gint current_code_start_offset;
   const MarkydLanguageHighlight *current_code_language;
@@ -515,6 +517,8 @@ static void insert_text(RenderCtx *ctx, const gchar *text, gsize len) {
 
   apply_active_tags(ctx, start_offset, end_offset);
   update_newline_state(ctx, text, len);
+  ctx->last_output_was_image = FALSE;
+  ctx->image_softbr_offset = -1;
 }
 
 static void insert_cstr(RenderCtx *ctx, const gchar *text) {
@@ -1271,6 +1275,8 @@ static void table_emit_anchor(RenderCtx *ctx) {
   /* Keep table text searchable via Ctrl+F without showing duplicate content. */
   table_emit_hidden_search_text(ctx, ctx->table_model, anchor);
 
+  ctx->last_output_was_image = FALSE;
+  ctx->image_softbr_offset = -1;
   ctx->table_model = NULL;
 }
 
@@ -1282,8 +1288,24 @@ static void image_emit_anchor(RenderCtx *ctx, const gchar *href) {
     return;
   }
 
+  /* Consecutive images separated only by a soft break flow on one line. */
+  if (ctx->image_softbr_offset >= 0 &&
+      gtk_text_iter_get_offset(&ctx->iter) == ctx->image_softbr_offset + 1) {
+    GtkTextIter br_start;
+    GtkTextIter br_end;
+    gtk_text_buffer_get_iter_at_offset(ctx->buffer, &br_start,
+                                       ctx->image_softbr_offset);
+    gtk_text_buffer_get_iter_at_offset(ctx->buffer, &br_end,
+                                       ctx->image_softbr_offset + 1);
+    gtk_text_buffer_delete(ctx->buffer, &br_start, &br_end);
+    gtk_text_buffer_insert(ctx->buffer, &br_start, " ", 1);
+    ctx->iter = br_start;
+  }
+  ctx->image_softbr_offset = -1;
+
   anchor = gtk_text_buffer_create_child_anchor(ctx->buffer, &ctx->iter);
   note_non_newline_output(ctx);
+  ctx->last_output_was_image = TRUE;
   g_object_set_data(G_OBJECT(anchor), VIEWMD_IMAGE_ANCHOR_DATA, GINT_TO_POINTER(1));
   g_object_set_data_full(G_OBJECT(anchor), VIEWMD_IMAGE_SRC_DATA,
                          g_strdup(ctx->image_src), g_free);
@@ -1299,9 +1321,6 @@ static void image_emit_anchor(RenderCtx *ctx, const gchar *href) {
     g_object_set_data_full(G_OBJECT(anchor), VIEWMD_IMAGE_HREF_DATA,
                            g_strdup(href), g_free);
   }
-
-  /* Keep following markdown on a new visual line after embedded images. */
-  insert_cstr(ctx, "\n");
 }
 
 static void insert_list_marker(RenderCtx *ctx, const MD_BLOCK_LI_DETAIL *detail) {
@@ -1538,6 +1557,9 @@ static int on_leave_block(MD_BLOCKTYPE type, void *detail, void *userdata) {
     table_emit_anchor(ctx);
     ensure_newlines(ctx, 2);
   }
+
+  ctx->last_output_was_image = FALSE;
+  ctx->image_softbr_offset = -1;
 
   if (ctx->block_stack->len > 0) {
     BlockState state =
@@ -1783,7 +1805,13 @@ static int on_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
   } else if (ctx->table_cell_text) {
     table_capture_append(ctx, rendered);
   } else {
+    gboolean after_image_softbr =
+        (type == MD_TEXT_SOFTBR && ctx->last_output_was_image);
+    gint softbr_offset = gtk_text_iter_get_offset(&ctx->iter);
     insert_cstr(ctx, rendered);
+    if (after_image_softbr) {
+      ctx->image_softbr_offset = softbr_offset;
+    }
     capture_heading_text(ctx, rendered);
   }
   g_free(rendered);
@@ -2177,6 +2205,7 @@ void markdown_apply_tags(GtkTextBuffer *buffer, const gchar *source) {
   ctx.anchor_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   ctx.current_code_start_offset = -1;
   ctx.current_code_language = NULL;
+  ctx.image_softbr_offset = -1;
   ctx.heading_start_offset = 0;
   ctx.has_output = FALSE;
   ctx.trailing_newlines = 0;

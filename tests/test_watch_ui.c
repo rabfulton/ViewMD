@@ -353,6 +353,35 @@ static GtkWidget *find_label_with_text(GtkWidget *widget, const gchar *text) {
   return found;
 }
 
+static void get_image_logical_size(GtkImage *image, gint *out_w, gint *out_h) {
+  GtkImageType storage = gtk_image_get_storage_type(image);
+  if (storage == GTK_IMAGE_PIXBUF) {
+    GdkPixbuf *pb = gtk_image_get_pixbuf(image);
+    g_assert_nonnull(pb);
+    if (out_w) {
+      *out_w = gdk_pixbuf_get_width(pb);
+    }
+    if (out_h) {
+      *out_h = gdk_pixbuf_get_height(pb);
+    }
+  } else if (storage == GTK_IMAGE_SURFACE) {
+    cairo_surface_t *surface = NULL;
+    double sx = 1.0, sy = 1.0;
+    g_object_get(image, "surface", &surface, NULL);
+    g_assert_nonnull(surface);
+    cairo_surface_get_device_scale(surface, &sx, &sy);
+    if (out_w) {
+      *out_w = (gint)(cairo_image_surface_get_width(surface) / sx + 0.5);
+    }
+    if (out_h) {
+      *out_h = (gint)(cairo_image_surface_get_height(surface) / sy + 0.5);
+    }
+    cairo_surface_destroy(surface);
+  } else {
+    g_assert_not_reached();
+  }
+}
+
 static GtkWidget *find_table_cell(GtkWidget *table_widget, gint row, gint col) {
   GList *children = gtk_container_get_children(GTK_CONTAINER(table_widget));
   GtkWidget *grid = children ? children->data : NULL;
@@ -439,14 +468,25 @@ static void test_table_images_render_and_scale(Fixture *fixture,
   GtkWidget *img1 = gtk_bin_get_child(GTK_BIN(slot1));
   g_assert_true(GTK_IS_IMAGE(img0));
   g_assert_true(GTK_IS_IMAGE(img1));
-  GdkPixbuf *pb0 = gtk_image_get_pixbuf(GTK_IMAGE(img0));
-  g_assert_nonnull(pb0);
-  gint w_at_900 = gdk_pixbuf_get_width(pb0);
-  gint h_at_900 = gdk_pixbuf_get_height(pb0);
+  gint w_at_900 = 0, h_at_900 = 0;
+  get_image_logical_size(GTK_IMAGE(img0), &w_at_900, &h_at_900);
   g_assert_cmpint(w_at_900, >, 200);
   g_assert_cmpint(w_at_900, <, 450);
   /* Verify 16:9 aspect ratio preserved. */
   g_assert_cmpint(ABS(h_at_900 * 16 - w_at_900 * 9), <=, 16);
+  if (gtk_widget_get_scale_factor(img0) > 1) {
+    cairo_surface_t *surface = NULL;
+    double sx = 1.0, sy = 1.0;
+    g_assert_cmpint(gtk_image_get_storage_type(GTK_IMAGE(img0)), ==,
+                    GTK_IMAGE_SURFACE);
+    g_object_get(img0, "surface", &surface, NULL);
+    g_assert_nonnull(surface);
+    cairo_surface_get_device_scale(surface, &sx, &sy);
+    g_assert_cmpfloat(sx, ==, (double)gtk_widget_get_scale_factor(img0));
+    g_assert_cmpint(cairo_image_surface_get_width(surface), ==,
+                    w_at_900 * gtk_widget_get_scale_factor(img0));
+    cairo_surface_destroy(surface);
+  }
 
   /* Table 2: 4 gallery screenshots + header/caption labels. */
   GtkWidget *table2 = g_ptr_array_index(tables, 1);
@@ -467,7 +507,9 @@ static void test_table_images_render_and_scale(Fixture *fixture,
   g_assert_cmpuint(cell_icon_slots->len, ==, 1);
   GtkWidget *icon_img = gtk_bin_get_child(GTK_BIN(g_ptr_array_index(cell_icon_slots, 0)));
   g_assert_true(GTK_IS_IMAGE(icon_img));
-  g_assert_cmpint(gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(icon_img))), ==, 24);
+  gint icon_w = 0;
+  get_image_logical_size(GTK_IMAGE(icon_img), &icon_w, NULL);
+  g_assert_cmpint(icon_w, ==, 24);
   g_assert_nonnull(find_label_with_text(find_table_cell(table3, 1, 0), "Label"));
 
   GtkWidget *spaced_slot = gtk_bin_get_child(GTK_BIN(find_table_cell(table3, 1, 1)));
@@ -484,13 +526,15 @@ static void test_table_images_render_and_scale(Fixture *fixture,
   /* Resizing the window smaller and larger rescales table images dynamically. */
   gtk_window_resize(GTK_WINDOW(win), 500, 700);
   pump(250);
-  gint w_at_500 = gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(img0)));
+  gint w_at_500 = 0;
+  get_image_logical_size(GTK_IMAGE(img0), &w_at_500, NULL);
   g_assert_cmpint(w_at_500, <, w_at_900);
   g_assert_cmpint(w_at_500, >, 100);
 
   gtk_window_resize(GTK_WINDOW(win), 1150, 700);
   pump(250);
-  gint w_at_1150 = gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(img0)));
+  gint w_at_1150 = 0;
+  get_image_logical_size(GTK_IMAGE(img0), &w_at_1150, NULL);
   g_assert_cmpint(w_at_1150, >, w_at_900);
   g_assert_cmpint(w_at_1150, <=, 600);
 
@@ -679,6 +723,280 @@ static void test_theme_live_preview_apply_and_cancel(Fixture *fixture,
   config_free(saved);
 }
 
+static void test_inline_images_layout(Fixture *fixture, gconstpointer unused) {
+  (void)unused;
+  MarkydEditor *editor = fixture->application->editor;
+  GtkWidget *win = fixture->application->window->window;
+  GtkTextView *tv = GTK_TEXT_VIEW(editor->text_view);
+
+  gchar *b1 = g_build_filename(fixture->directory, "b1.png", NULL);
+  gchar *b2 = g_build_filename(fixture->directory, "b2.png", NULL);
+  gchar *b3 = g_build_filename(fixture->directory, "b3.png", NULL);
+  gchar *icon = g_build_filename(fixture->directory, "icon.png", NULL);
+  create_test_image(b1, "png", 140, 20, 0x22aa44ff);
+  create_test_image(b2, "png", 140, 20, 0x2266ccff);
+  create_test_image(b3, "png", 140, 20, 0xee7722ff);
+  create_test_image(icon, "png", 16, 16, 0xaa44ccff);
+
+  const gchar *doc =
+      "[![Build](b1.png)](#)\n"
+      "[![License](b2.png)](#)\n"
+      "[![Version](b3.png)](#)\n\n"
+      "Before ![icon](icon.png) after\n\n"
+      "[![Remote A](https://img.shields.io/badge/a-1-blue)](#)\n"
+      "[![Remote B](https://img.shields.io/badge/b-2-green)](#)\n\n"
+      "![Para 1](b1.png)\n\n"
+      "![Para 2](b2.png)\n";
+
+  gtk_window_resize(GTK_WINDOW(win), 800, 600);
+  g_assert_true(g_file_set_contents(fixture->path, doc, -1, NULL));
+  g_assert_true(markyd_app_open_file(fixture->application, fixture->path));
+  pump(300);
+
+  /* Collect offsets of all 8 image anchors in document order. */
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  GArray *offsets = g_array_new(FALSE, FALSE, sizeof(gint));
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ANCHOR_DATA)) {
+      gint off = gtk_text_iter_get_offset(&iter);
+      g_array_append_val(offsets, off);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(offsets->len, ==, 8);
+
+  /* 1) First 3 local badges sit side-by-side on the same visual line. */
+  GdkRectangle r0, r1, r2;
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 0));
+  gtk_text_view_get_iter_location(tv, &iter, &r0);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 1));
+  gtk_text_view_get_iter_location(tv, &iter, &r1);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 2));
+  gtk_text_view_get_iter_location(tv, &iter, &r2);
+  g_assert_cmpint(r0.y, ==, r1.y);
+  g_assert_cmpint(r1.y, ==, r2.y);
+  g_assert_cmpint(r0.x, <, r1.x);
+  g_assert_cmpint(r1.x, <, r2.x);
+
+  /* 2) Inline icon shares its visual line with surrounding "Before" and "after". */
+  gint icon_off = g_array_index(offsets, gint, 3);
+  GdkRectangle r_before, r_icon, r_after;
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter, icon_off - 7);
+  gtk_text_view_get_iter_location(tv, &iter, &r_before);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter, icon_off);
+  gtk_text_view_get_iter_location(tv, &iter, &r_icon);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter, icon_off + 2);
+  gtk_text_view_get_iter_location(tv, &iter, &r_after);
+  g_assert_cmpint(r_before.y, ==, r_after.y);
+  g_assert_cmpint(r_icon.y, >=, r_before.y);
+  g_assert_cmpint(r_icon.y, <, r_before.y + r_before.height);
+  g_assert_cmpint(r_before.x, <, r_icon.x);
+  g_assert_cmpint(r_icon.x, <, r_after.x);
+
+  /* 3) Remote fallback badges also sit side-by-side on one line. */
+  GdkRectangle r_rem0, r_rem1;
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 4));
+  gtk_text_view_get_iter_location(tv, &iter, &r_rem0);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 5));
+  gtk_text_view_get_iter_location(tv, &iter, &r_rem1);
+  g_assert_cmpint(r_rem0.y, ==, r_rem1.y);
+  g_assert_cmpint(r_rem0.x, <, r_rem1.x);
+
+  /* 4) Separate paragraphs stay on separate lines. */
+  GdkRectangle r_p1, r_p2;
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 6));
+  gtk_text_view_get_iter_location(tv, &iter, &r_p1);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 7));
+  gtk_text_view_get_iter_location(tv, &iter, &r_p2);
+  g_assert_cmpint(r_p2.y, >, r_p1.y);
+
+  /* 5) Narrowing the window wraps the 3rd badge onto the next visual line. */
+  gtk_window_resize(GTK_WINDOW(win), 340, 600);
+  pump(250);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 0));
+  gtk_text_view_get_iter_location(tv, &iter, &r0);
+  gtk_text_buffer_get_iter_at_offset(editor->buffer, &iter,
+                                     g_array_index(offsets, gint, 2));
+  gtk_text_view_get_iter_location(tv, &iter, &r2);
+  g_assert_cmpint(r2.y, >, r0.y);
+
+  g_array_free(offsets, TRUE);
+  g_free(b1);
+  g_free(b2);
+  g_free(b3);
+  g_free(icon);
+}
+
+static guint count_log_matches(const gchar *log_path, const gchar *needle) {
+  gchar *contents = NULL;
+  guint count = 0;
+  if (!g_file_get_contents(log_path, &contents, NULL, NULL) || !contents) {
+    return 0;
+  }
+  const gchar *p = contents;
+  while ((p = strstr(p, needle)) != NULL) {
+    count++;
+    p += strlen(needle);
+  }
+  g_free(contents);
+  return count;
+}
+
+static void test_remote_images_opt_in(Fixture *fixture, gconstpointer unused) {
+  (void)unused;
+  MarkydEditor *editor = fixture->application->editor;
+  const gchar *orig_path = g_getenv("PATH");
+  gchar *saved_path = orig_path ? g_strdup(orig_path) : NULL;
+
+  gchar *mock_bin = g_build_filename(fixture->directory, "mockbin", NULL);
+  gchar *mock_curl = g_build_filename(mock_bin, "curl", NULL);
+  gchar *badge_png = g_build_filename(fixture->directory, "remote_badge.png", NULL);
+  gchar *table_png = g_build_filename(fixture->directory, "remote_table.png", NULL);
+  gchar *log_path = g_build_filename(fixture->directory, "curl.log", NULL);
+
+  create_test_image(badge_png, "png", 90, 20, 0x2288ddff);
+  create_test_image(table_png, "png", 600, 300, 0xdd6622ff);
+  g_assert_cmpint(g_mkdir_with_parents(mock_bin, 0755), ==, 0);
+
+  gchar *script = g_strdup_printf(
+      "#!/bin/sh\n"
+      "saw_proto=0\n"
+      "saw_ddash=0\n"
+      "url=\"\"\n"
+      "for arg in \"$@\"; do\n"
+      "  if [ \"$arg\" = \"=http,https\" ]; then saw_proto=1; fi\n"
+      "  if [ \"$arg\" = \"--\" ]; then saw_ddash=1; continue; fi\n"
+      "  url=\"$arg\"\n"
+      "done\n"
+      "if [ \"$saw_proto\" != \"1\" ] || [ \"$saw_ddash\" != \"1\" ]; then exit 99; fi\n"
+      "echo \"$url\" >> \"%s\"\n"
+      "case \"$url\" in\n"
+      "  */badge.png) cat \"%s\" ;;\n"
+      "  */table.png) cat \"%s\" ;;\n"
+      "  */huge.png) dd if=/dev/zero bs=1048576 count=11 2>/dev/null ;;\n"
+      "  *) exit 22 ;;\n"
+      "esac\n",
+      log_path, badge_png, table_png);
+  g_assert_true(g_file_set_contents(mock_curl, script, -1, NULL));
+  g_assert_cmpint(g_chmod(mock_curl, 0755), ==, 0);
+  g_free(script);
+
+  gchar *new_path = g_strdup_printf("%s:%s", mock_bin, saved_path ? saved_path : "/usr/bin:/bin");
+  g_setenv("PATH", new_path, TRUE);
+  g_free(new_path);
+
+  const gchar *doc =
+      "[![Remote Badge](https://example.test/badge.png)](#) "
+      "![Missing Remote](https://example.test/missing.png) "
+      "![Huge Remote](https://example.test/huge.png)\n\n"
+      "| Preview |\n"
+      "| :---: |\n"
+      "| ![Table Remote](https://example.test/table.png) |\n";
+
+  g_assert_false(config->load_remote_images);
+  g_assert_true(g_file_set_contents(fixture->path, doc, -1, NULL));
+  g_assert_true(markyd_app_open_file(fixture->application, fixture->path));
+  pump(200);
+
+  /* Default OFF: curl must never be invoked, all remote images are fallback labels. */
+  g_assert_false(g_file_test(log_path, G_FILE_TEST_EXISTS));
+
+  /* Toggle ON + Cancel: remains OFF and never invokes curl. */
+  change_setting(fixture, "Load remote images", TRUE, GTK_RESPONSE_CANCEL);
+  pump(150);
+  g_assert_false(config->load_remote_images);
+  g_assert_false(g_file_test(log_path, G_FILE_TEST_EXISTS));
+
+  /* Toggle ON + Apply: persists setting and loads valid remote images via curl. */
+  change_setting(fixture, "Load remote images", TRUE, GTK_RESPONSE_APPLY);
+  pump(400);
+  g_assert_true(config->load_remote_images);
+
+  MarkydConfig *saved = config_new();
+  g_assert_true(config_load(saved));
+  g_assert_true(saved->load_remote_images);
+  config_free(saved);
+
+  /* Inspect inline anchors and table image slot. */
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  GPtrArray *inline_widgets = g_ptr_array_new();
+  GtkWidget *table_widget = NULL;
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ANCHOR_DATA)) {
+      g_ptr_array_add(inline_widgets,
+                      g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_WIDGET_DATA));
+    } else if (anchor &&
+               g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      table_widget = g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(inline_widgets->len, ==, 3);
+  g_assert_nonnull(table_widget);
+
+  GtkWidget *badge_child = gtk_bin_get_child(GTK_BIN(g_ptr_array_index(inline_widgets, 0)));
+  GtkWidget *missing_child = gtk_bin_get_child(GTK_BIN(g_ptr_array_index(inline_widgets, 1)));
+  GtkWidget *huge_child = gtk_bin_get_child(GTK_BIN(g_ptr_array_index(inline_widgets, 2)));
+  g_assert_true(GTK_IS_IMAGE(badge_child));
+  gint badge_w = 0;
+  get_image_logical_size(GTK_IMAGE(badge_child), &badge_w, NULL);
+  g_assert_cmpint(badge_w, ==, 90);
+  g_assert_true(GTK_IS_LABEL(missing_child));
+  g_assert_true(GTK_IS_LABEL(huge_child));
+
+  GtkWidget *table_slot = gtk_bin_get_child(GTK_BIN(find_table_cell(table_widget, 1, 0)));
+  g_assert_nonnull(table_slot);
+  g_assert_true(GTK_IS_IMAGE(gtk_bin_get_child(GTK_BIN(table_slot))));
+
+  guint badge_calls = count_log_matches(log_path, "https://example.test/badge.png");
+  guint table_calls = count_log_matches(log_path, "https://example.test/table.png");
+  g_assert_cmpuint(badge_calls, ==, 1);
+  g_assert_cmpuint(table_calls, ==, 1);
+
+  /* Reloading the document reuses the session cache without refetching. */
+  markyd_editor_reload_content(editor, doc);
+  pump(250);
+  g_assert_cmpuint(count_log_matches(log_path, "https://example.test/badge.png"), ==, 1);
+  g_assert_cmpuint(count_log_matches(log_path, "https://example.test/table.png"), ==, 1);
+
+  /* Toggling OFF + Apply reverts remote images back to fallback labels. */
+  change_setting(fixture, "Load remote images", FALSE, GTK_RESPONSE_APPLY);
+  pump(200);
+  g_assert_false(config->load_remote_images);
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ANCHOR_DATA)) {
+      GtkWidget *w = g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_WIDGET_DATA);
+      g_assert_true(GTK_IS_LABEL(gtk_bin_get_child(GTK_BIN(w))));
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+
+  g_ptr_array_free(inline_widgets, TRUE);
+  if (saved_path) {
+    g_setenv("PATH", saved_path, TRUE);
+    g_free(saved_path);
+  }
+  g_free(mock_bin);
+  g_free(mock_curl);
+  g_free(badge_png);
+  g_free(table_png);
+  g_free(log_path);
+}
+
 static void test_pending_restore_cleanup(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   MarkydEditor *editor = fixture->application->editor;
@@ -713,6 +1031,8 @@ int main(int argc, char **argv) {
   ADD_TEST("table-images-render-and-scale", test_table_images_render_and_scale);
   ADD_TEST("table-image-links-and-search", test_table_image_links_and_search);
   ADD_TEST("theme-live-preview", test_theme_live_preview_apply_and_cancel);
+  ADD_TEST("inline-images-layout", test_inline_images_layout);
+  ADD_TEST("remote-images-opt-in", test_remote_images_opt_in);
   ADD_TEST("pending-restore-cleanup", test_pending_restore_cleanup);
   gint result = g_test_run();
   g_object_unref(test_application);

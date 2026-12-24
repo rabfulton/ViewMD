@@ -1,9 +1,13 @@
 #include "editor.h"
 #include "app.h"
+#include "config.h"
 #include "markdown.h"
 #include <string.h>
 
 #define VIEWMD_TABLE_IMAGE_WIDGETS_DATA "viewmd-table-image-widgets"
+#define VIEWMD_IMAGE_ORIG_SCALE_DATA "viewmd-image-orig-scale"
+#define VIEWMD_REMOTE_IMAGE_MAX_BYTES (10 * 1024 * 1024)
+#define VIEWMD_REMOTE_IMAGE_CACHE_MAX 128
 
 static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event,
                                   gpointer user_data);
@@ -25,6 +29,8 @@ static gboolean resolve_image_source_path(MarkydEditor *self, const gchar *src,
 static gboolean markyd_editor_open_link(MarkydEditor *self, const gchar *uri);
 static void on_text_view_size_allocate(GtkWidget *widget, GtkAllocation *allocation,
                                        gpointer user_data);
+static void on_text_view_scale_factor_changed(GObject *object, GParamSpec *pspec,
+                                              gpointer user_data);
 
 static gchar *get_url_from_iter_tags(GtkTextIter *iter) {
   GSList *tags;
@@ -143,10 +149,21 @@ static void set_link_cursor(MarkydEditor *self, gboolean active) {
   set_gdk_window_link_cursor(win, active);
 }
 
+static void cancel_remote_image_fetches(MarkydEditor *self) {
+  if (!self || !self->remote_image_cancellable) {
+    return;
+  }
+  g_cancellable_cancel(self->remote_image_cancellable);
+  g_clear_object(&self->remote_image_cancellable);
+}
+
 static void apply_markdown(MarkydEditor *self) {
   if (!self || !self->buffer || !self->text_view) {
     return;
   }
+
+  cancel_remote_image_fetches(self);
+  self->remote_image_cancellable = g_cancellable_new();
 
   self->updating_tags = TRUE;
   markdown_apply_tags(self->buffer,
@@ -259,8 +276,14 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
   GdkPixbuf *orig;
   gint ow;
   gint oh;
-  gint target_w;
+  gint orig_scale;
+  gint nat_w;
+  gint nat_h;
+  gint logical_w;
+  gint logical_h;
+  gint scale;
   gint last_w;
+  gint last_scale;
 
   if (!widget || max_width <= 0) {
     return;
@@ -278,17 +301,62 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
     return;
   }
 
-  target_w = MIN(ow, max_width);
+  orig_scale = GPOINTER_TO_INT(
+      g_object_get_data(G_OBJECT(orig), VIEWMD_IMAGE_ORIG_SCALE_DATA));
+  if (orig_scale < 1) {
+    orig_scale = 1;
+  }
+
+  nat_w = MAX((ow + orig_scale / 2) / orig_scale, 1);
+  nat_h = MAX((oh + orig_scale / 2) / orig_scale, 1);
+
+  logical_w = MIN(nat_w, max_width);
+  logical_h = (logical_w < nat_w)
+                  ? MAX((gint)(((gdouble)nat_h * (gdouble)logical_w) /
+                               (gdouble)nat_w),
+                        1)
+                  : nat_h;
+
+  scale = gtk_widget_get_scale_factor(image);
+  if (scale < 1) {
+    scale = 1;
+  }
+
   last_w = GPOINTER_TO_INT(
       g_object_get_data(G_OBJECT(widget), "viewmd-image-scaled-width"));
-  if (target_w == last_w) {
+  last_scale = GPOINTER_TO_INT(
+      g_object_get_data(G_OBJECT(widget), "viewmd-image-scaled-scale"));
+  if (logical_w == last_w && scale == last_scale) {
     return;
   }
 
-  if (target_w < ow) {
-    gint nh = (gint)(((gdouble)oh * (gdouble)target_w) / (gdouble)ow);
-    GdkPixbuf *scaled =
-        gdk_pixbuf_scale_simple(orig, target_w, MAX(nh, 1), GDK_INTERP_BILINEAR);
+  if (scale > 1 && (orig_scale > 1 || ow > logical_w)) {
+    gint phys_w = MAX(logical_w * scale, 1);
+    gint phys_h = MAX(logical_h * scale, 1);
+    GdkPixbuf *source_pb = orig;
+    GdkPixbuf *scaled = NULL;
+
+    if (phys_w != ow || phys_h != oh) {
+      scaled = gdk_pixbuf_scale_simple(orig, phys_w, phys_h, GDK_INTERP_BILINEAR);
+      if (scaled) {
+        source_pb = scaled;
+      }
+    }
+
+    cairo_surface_t *surface = gdk_cairo_surface_create_from_pixbuf(
+        source_pb, scale, gtk_widget_get_window(image));
+    if (surface) {
+      gtk_image_set_from_surface(GTK_IMAGE(image), surface);
+      cairo_surface_destroy(surface);
+    } else {
+      gtk_image_set_from_pixbuf(GTK_IMAGE(image), source_pb);
+    }
+    if (scaled) {
+      g_object_unref(scaled);
+    }
+  } else if (logical_w != ow || logical_h != oh) {
+    GdkPixbuf *scaled = gdk_pixbuf_scale_simple(orig, logical_w, logical_h,
+                                                GDK_INTERP_BILINEAR);
     gtk_image_set_from_pixbuf(GTK_IMAGE(image), scaled);
     if (scaled) {
       g_object_unref(scaled);
@@ -296,8 +364,11 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
   } else {
     gtk_image_set_from_pixbuf(GTK_IMAGE(image), orig);
   }
+
   g_object_set_data(G_OBJECT(widget), "viewmd-image-scaled-width",
-                    GINT_TO_POINTER(target_w));
+                    GINT_TO_POINTER(logical_w));
+  g_object_set_data(G_OBJECT(widget), "viewmd-image-scaled-scale",
+                    GINT_TO_POINTER(scale));
 }
 
 static void refresh_image_widget_scales(MarkydEditor *self) {
@@ -398,34 +469,358 @@ static gboolean on_linked_image_button_release(GtkWidget *widget,
   return FALSE;
 }
 
+static gboolean is_remote_http_url(const gchar *src) {
+  if (!src) {
+    return FALSE;
+  }
+  return g_ascii_strncasecmp(src, "http://", 7) == 0 ||
+         g_ascii_strncasecmp(src, "https://", 8) == 0;
+}
+
+static void attach_pixbuf_to_event_box(GtkWidget *event_box, GdkPixbuf *orig,
+                                       gint max_width) {
+  GtkWidget *existing;
+  GtkWidget *image;
+
+  if (!event_box || !GDK_IS_PIXBUF(orig)) {
+    return;
+  }
+
+  existing = gtk_bin_get_child(GTK_BIN(event_box));
+  if (existing) {
+    gtk_container_remove(GTK_CONTAINER(event_box), existing);
+  }
+
+  image = gtk_image_new();
+  gtk_container_add(GTK_CONTAINER(event_box), image);
+  g_object_set_data(G_OBJECT(event_box), "viewmd-image-widget-child", image);
+  g_object_set_data_full(G_OBJECT(event_box), "viewmd-image-orig-pixbuf",
+                         g_object_ref(orig), g_object_unref);
+  g_object_set_data(G_OBJECT(event_box), "viewmd-image-scaled-width",
+                    GINT_TO_POINTER(0));
+  g_object_set_data(G_OBJECT(event_box), "viewmd-image-scaled-scale",
+                    GINT_TO_POINTER(0));
+  scale_image_widget(event_box, max_width);
+  gtk_widget_show(image);
+}
+
+typedef struct {
+  gint scale;
+  gboolean scaled_vector;
+} PixbufLoaderScaleCtx;
+
+static void on_pixbuf_loader_size_prepared(GdkPixbufLoader *loader, gint width,
+                                           gint height, gpointer user_data) {
+  PixbufLoaderScaleCtx *ctx = (PixbufLoaderScaleCtx *)user_data;
+  GdkPixbufFormat *format;
+
+  if (!ctx || ctx->scale <= 1 || width <= 0 || height <= 0) {
+    return;
+  }
+
+  format = gdk_pixbuf_loader_get_format(loader);
+  if (format && gdk_pixbuf_format_is_scalable(format)) {
+    gdk_pixbuf_loader_set_size(loader, width * ctx->scale, height * ctx->scale);
+    ctx->scaled_vector = TRUE;
+  }
+}
+
+static GdkPixbuf *pixbuf_from_data_for_scale(const guchar *data, gsize len,
+                                             gint scale) {
+  GdkPixbufLoader *loader;
+  PixbufLoaderScaleCtx ctx = {MAX(scale, 1), FALSE};
+  GdkPixbuf *pixbuf = NULL;
+  GError *err = NULL;
+
+  if (!data || len == 0) {
+    return NULL;
+  }
+
+  loader = gdk_pixbuf_loader_new();
+  if (ctx.scale > 1) {
+    g_signal_connect(loader, "size-prepared",
+                     G_CALLBACK(on_pixbuf_loader_size_prepared), &ctx);
+  }
+
+  if (gdk_pixbuf_loader_write(loader, data, len, &err) &&
+      gdk_pixbuf_loader_close(loader, &err)) {
+    GdkPixbuf *loaded = gdk_pixbuf_loader_get_pixbuf(loader);
+    if (loaded) {
+      pixbuf = gdk_pixbuf_apply_embedded_orientation(loaded);
+      if (pixbuf && ctx.scaled_vector) {
+        g_object_set_data(G_OBJECT(pixbuf), VIEWMD_IMAGE_ORIG_SCALE_DATA,
+                          GINT_TO_POINTER(ctx.scale));
+      }
+    }
+  } else {
+    g_clear_error(&err);
+    gdk_pixbuf_loader_close(loader, NULL);
+  }
+  g_object_unref(loader);
+  return pixbuf;
+}
+
+static GdkPixbuf *pixbuf_from_bytes(GBytes *bytes, gint scale) {
+  gsize len = 0;
+  const guchar *data;
+
+  if (!bytes) {
+    return NULL;
+  }
+
+  data = g_bytes_get_data(bytes, &len);
+  return pixbuf_from_data_for_scale(data, len, scale);
+}
+
+static GdkPixbuf *pixbuf_from_file_for_scale(const gchar *path, gint scale) {
+  if (!path) {
+    return NULL;
+  }
+  if (scale <= 1) {
+    GError *err = NULL;
+    GdkPixbuf *loaded = gdk_pixbuf_new_from_file(path, &err);
+    if (!loaded) {
+      g_clear_error(&err);
+      return NULL;
+    }
+    GdkPixbuf *orig = gdk_pixbuf_apply_embedded_orientation(loaded);
+    g_object_unref(loaded);
+    return orig;
+  }
+
+  gchar *contents = NULL;
+  gsize len = 0;
+  GError *err = NULL;
+  if (!g_file_get_contents(path, &contents, &len, &err)) {
+    g_clear_error(&err);
+    return NULL;
+  }
+  GdkPixbuf *orig = pixbuf_from_data_for_scale((const guchar *)contents, len, scale);
+  g_free(contents);
+  return orig;
+}
+
+typedef struct {
+  MarkydEditor *editor;
+  GtkWidget *event_box; /* Weak pointer; cleared automatically on widget destroy. */
+  gchar *url;
+  GCancellable *cancellable;
+  gboolean is_table_image;
+  guint col_count;
+  guint cell_images;
+} RemoteImageRequest;
+
+static void remote_image_request_free(RemoteImageRequest *req) {
+  if (!req) {
+    return;
+  }
+  if (req->event_box) {
+    g_object_remove_weak_pointer(G_OBJECT(req->event_box),
+                                 (gpointer *)&req->event_box);
+    req->event_box = NULL;
+  }
+  g_clear_object(&req->cancellable);
+  g_free(req->url);
+  g_free(req);
+}
+
+static void fetch_remote_image_thread(GTask *task, gpointer source_object,
+                                      gpointer task_data,
+                                      GCancellable *cancellable) {
+  const gchar *url = (const gchar *)task_data;
+  const gchar *argv[] = {
+      "curl",
+      "-fsSL",
+      "--proto",
+      "=http,https",
+      "--proto-redir",
+      "=http,https",
+      "--max-time",
+      "10",
+      "--max-redirs",
+      "5",
+      "--max-filesize",
+      "10485760",
+      "--",
+      url,
+      NULL,
+  };
+  GError *error = NULL;
+  GSubprocess *proc;
+  GInputStream *stdout_pipe;
+  GByteArray *buf;
+  guint8 chunk[16384];
+  gboolean too_large = FALSE;
+  gboolean read_failed = FALSE;
+
+  (void)source_object;
+
+  if (!url || g_cancellable_is_cancelled(cancellable)) {
+    g_task_return_pointer(task, NULL, NULL);
+    return;
+  }
+
+  proc = g_subprocess_newv(
+      argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+      &error);
+  if (!proc) {
+    g_clear_error(&error);
+    g_task_return_pointer(task, NULL, NULL);
+    return;
+  }
+
+  stdout_pipe = g_subprocess_get_stdout_pipe(proc);
+  buf = g_byte_array_new();
+
+  while (!g_cancellable_is_cancelled(cancellable)) {
+    gssize n = g_input_stream_read(stdout_pipe, chunk, sizeof(chunk),
+                                   cancellable, &error);
+    if (n < 0) {
+      read_failed = TRUE;
+      g_clear_error(&error);
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (buf->len + (gsize)n > VIEWMD_REMOTE_IMAGE_MAX_BYTES) {
+      too_large = TRUE;
+      break;
+    }
+    g_byte_array_append(buf, chunk, (guint)n);
+  }
+
+  if (too_large || read_failed || g_cancellable_is_cancelled(cancellable)) {
+    g_subprocess_force_exit(proc);
+    g_subprocess_wait(proc, NULL, NULL);
+    g_byte_array_unref(buf);
+    g_object_unref(proc);
+    g_task_return_pointer(task, NULL, NULL);
+    return;
+  }
+
+  if (!g_subprocess_wait_check(proc, cancellable, &error) || buf->len == 0) {
+    g_clear_error(&error);
+    g_byte_array_unref(buf);
+    g_object_unref(proc);
+    g_task_return_pointer(task, NULL, NULL);
+    return;
+  }
+
+  g_object_unref(proc);
+  g_task_return_pointer(task, g_byte_array_free_to_bytes(buf),
+                        (GDestroyNotify)g_bytes_unref);
+}
+
+static void on_remote_image_fetched(GObject *source_object, GAsyncResult *result,
+                                    gpointer user_data) {
+  RemoteImageRequest *req = (RemoteImageRequest *)user_data;
+  GError *error = NULL;
+  GBytes *bytes;
+
+  (void)source_object;
+
+  bytes = g_task_propagate_pointer(G_TASK(result), &error);
+  g_clear_error(&error);
+
+  /* Check cancellation before dereferencing req->editor (editor may be freed). */
+  if (!bytes || g_cancellable_is_cancelled(req->cancellable) || !req->event_box ||
+      !config || !config->load_remote_images) {
+    if (bytes) {
+      g_bytes_unref(bytes);
+    }
+    remote_image_request_free(req);
+    return;
+  }
+
+  gint scale = gtk_widget_get_scale_factor(req->event_box);
+  GdkPixbuf *orig = pixbuf_from_bytes(bytes, scale);
+  g_bytes_unref(bytes);
+
+  if (orig) {
+    MarkydEditor *self = req->editor;
+    if (self->remote_image_cache) {
+      if (g_hash_table_size(self->remote_image_cache) >=
+          VIEWMD_REMOTE_IMAGE_CACHE_MAX) {
+        g_hash_table_remove_all(self->remote_image_cache);
+      }
+      g_hash_table_replace(self->remote_image_cache, g_strdup(req->url),
+                           g_object_ref(orig));
+    }
+
+    gint max_width = req->is_table_image
+                         ? get_table_image_max_width(self, req->col_count,
+                                                     req->cell_images)
+                         : get_image_max_width(self);
+    attach_pixbuf_to_event_box(req->event_box, orig, max_width);
+    g_object_unref(orig);
+  }
+
+  remote_image_request_free(req);
+}
+
+static void fetch_remote_image_async(MarkydEditor *self, GtkWidget *event_box,
+                                     const gchar *url) {
+  RemoteImageRequest *req;
+  GTask *task;
+
+  if (!self || !event_box || !url || !self->remote_image_cancellable) {
+    return;
+  }
+
+  req = g_new0(RemoteImageRequest, 1);
+  req->editor = self;
+  req->event_box = event_box;
+  g_object_add_weak_pointer(G_OBJECT(req->event_box),
+                            (gpointer *)&req->event_box);
+  req->url = g_strdup(url);
+  req->cancellable = g_object_ref(self->remote_image_cancellable);
+  req->is_table_image =
+      (g_object_get_data(G_OBJECT(event_box), VIEWMD_TABLE_IMAGE_SLOT_DATA) != NULL);
+  if (req->is_table_image) {
+    req->col_count = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(event_box), VIEWMD_TABLE_IMAGE_COL_COUNT_DATA));
+    req->cell_images = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(event_box), VIEWMD_TABLE_IMAGE_CELL_IMAGES_DATA));
+  }
+
+  task = g_task_new(NULL, req->cancellable, on_remote_image_fetched, req);
+  g_task_set_task_data(task, g_strdup(url), g_free);
+  g_task_run_in_thread(task, fetch_remote_image_thread);
+  g_object_unref(task);
+}
+
 static void populate_image_container(MarkydEditor *self, GtkWidget *event_box,
                                      const gchar *src, const gchar *alt,
                                      const gchar *href, gint max_width,
                                      gfloat fallback_xalign) {
   gchar *path = NULL;
   gboolean loaded_image = FALSE;
+  gboolean should_fetch_remote = FALSE;
 
   if (!self || !event_box) {
     return;
   }
 
   if (resolve_image_source_path(self, src, &path)) {
-    GError *err = NULL;
-    GdkPixbuf *loaded = gdk_pixbuf_new_from_file(path, &err);
-    if (loaded) {
-      GdkPixbuf *orig = gdk_pixbuf_apply_embedded_orientation(loaded);
-      GtkWidget *image = gtk_image_new();
-      g_object_unref(loaded);
-      gtk_container_add(GTK_CONTAINER(event_box), image);
-      g_object_set_data(G_OBJECT(event_box), "viewmd-image-widget-child", image);
-      g_object_set_data_full(G_OBJECT(event_box), "viewmd-image-orig-pixbuf",
-                             orig, g_object_unref);
-      scale_image_widget(event_box, max_width);
+    gint scale = self->text_view ? gtk_widget_get_scale_factor(self->text_view) : 1;
+    GdkPixbuf *orig = pixbuf_from_file_for_scale(path, scale);
+    if (orig) {
+      attach_pixbuf_to_event_box(event_box, orig, max_width);
+      g_object_unref(orig);
       loaded_image = TRUE;
-    } else if (err) {
-      g_error_free(err);
     }
     g_free(path);
+  } else if (config && config->load_remote_images && is_remote_http_url(src)) {
+    GdkPixbuf *cached = self->remote_image_cache
+                            ? g_hash_table_lookup(self->remote_image_cache, src)
+                            : NULL;
+    if (cached) {
+      attach_pixbuf_to_event_box(event_box, cached, max_width);
+      loaded_image = TRUE;
+    } else {
+      should_fetch_remote = TRUE;
+    }
   }
 
   if (!loaded_image) {
@@ -446,6 +841,10 @@ static void populate_image_container(MarkydEditor *self, GtkWidget *event_box,
     gtk_style_context_add_class(gtk_widget_get_style_context(fallback),
                                 "dim-label");
     gtk_container_add(GTK_CONTAINER(event_box), fallback);
+
+    if (should_fetch_remote) {
+      fetch_remote_image_async(self, event_box, src);
+    }
   }
 
   if (href && href[0] != '\0') {
@@ -717,6 +1116,8 @@ MarkydEditor *markyd_editor_new(MarkydApp *app) {
   self->source_content = g_strdup("");
   self->updating_tags = FALSE;
   self->markdown_idle_id = 0;
+  self->remote_image_cache =
+      g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 
   self->text_view = gtk_text_view_new();
   g_object_add_weak_pointer(G_OBJECT(self->text_view),
@@ -751,6 +1152,8 @@ MarkydEditor *markyd_editor_new(MarkydApp *app) {
                    G_CALLBACK(on_text_view_parent_set), self);
   g_signal_connect_after(self->text_view, "size-allocate",
                          G_CALLBACK(on_text_view_size_allocate), self);
+  g_signal_connect(self->text_view, "notify::scale-factor",
+                   G_CALLBACK(on_text_view_scale_factor_changed), self);
 
   return self;
 }
@@ -795,6 +1198,14 @@ static void on_text_view_size_allocate(GtkWidget *widget, GtkAllocation *allocat
   refresh_image_widget_scales(self);
 }
 
+static void on_text_view_scale_factor_changed(GObject *object, GParamSpec *pspec,
+                                              gpointer user_data) {
+  MarkydEditor *self = (MarkydEditor *)user_data;
+  (void)object;
+  (void)pspec;
+  refresh_image_widget_scales(self);
+}
+
 static void on_text_view_destroyed(GtkWidget *widget, gpointer user_data) {
   /* GtkTextView clears its buffer on dispose and then sets text targets.
      It is no longer a drop destination after we unset it, which would warn;
@@ -805,6 +1216,7 @@ static void on_text_view_destroyed(GtkWidget *widget, gpointer user_data) {
   if (!self) {
     return;
   }
+  cancel_remote_image_fetches(self);
   disconnect_scroll_parent(self);
   self->text_view = NULL;
   self->buffer = NULL;
@@ -825,6 +1237,7 @@ void markyd_editor_free(MarkydEditor *self) {
   if (self->scroll_restore_id) {
     g_source_remove(self->scroll_restore_id);
   }
+  cancel_remote_image_fetches(self);
   disconnect_scroll_parent(self);
   if (self->text_view) {
     /* The window may destroy the text view after this editor is freed.
@@ -839,6 +1252,7 @@ void markyd_editor_free(MarkydEditor *self) {
     g_source_remove(self->markdown_idle_id);
     self->markdown_idle_id = 0;
   }
+  g_clear_pointer(&self->remote_image_cache, g_hash_table_destroy);
   g_free(self->source_content);
   g_free(self);
 }

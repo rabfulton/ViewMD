@@ -23,6 +23,10 @@ typedef struct _MarkydEditor {
   gboolean preserve_scroll;
   gdouble reload_hscroll;
   gdouble reload_vscroll;
+
+  /* Opt-in remote image loading (via curl subprocess) and session cache. */
+  GCancellable *remote_image_cancellable;
+  GHashTable *remote_image_cache; /* gchar* URL -> GdkPixbuf* */
 } MarkydEditor;
 
 /* Lifecycle */

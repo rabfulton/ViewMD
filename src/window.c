@@ -16,6 +16,7 @@ typedef struct {
 #define TAG_SEARCH_CURRENT "viewmd_search_current"
 #define AUTO_RELOAD_TOGGLE_DATA "viewmd-auto-reload-toggle"
 #define HIDE_FRONT_MATTER_TOGGLE_DATA "viewmd-hide-front-matter-toggle"
+#define LOAD_REMOTE_IMAGES_TOGGLE_DATA "viewmd-load-remote-images-toggle"
 #define COLOR_TARGET_DATA "viewmd-color-target"
 
 typedef struct {
@@ -1067,6 +1068,9 @@ static void on_settings_clicked(GtkButton *button, gpointer user_data) {
     toggle = g_object_get_data(G_OBJECT(dialog), HIDE_FRONT_MATTER_TOGGLE_DATA);
     config->hide_front_matter =
         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle));
+    toggle = g_object_get_data(G_OBJECT(dialog), LOAD_REMOTE_IMAGES_TOGGLE_DATA);
+    config->load_remote_images =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle));
     markyd_app_update_file_watch(self->app);
     config_save(config);
     apply_live_appearance(self);
@@ -1436,6 +1440,7 @@ static GtkWidget *create_settings_dialog(MarkydApp *app,
   GtkWidget *theme_combo;
   GtkWidget *auto_reload_toggle;
   GtkWidget *hide_front_matter_toggle;
+  GtkWidget *load_remote_images_toggle;
   GtkWidget *h1_color_btn;
   GtkWidget *h2_color_btn;
   GtkWidget *h3_color_btn;
@@ -1538,6 +1543,17 @@ static GtkWidget *create_settings_dialog(MarkydApp *app,
   gtk_grid_attach(GTK_GRID(grid), hide_front_matter_toggle, 0, row++, 2, 1);
   g_object_set_data(G_OBJECT(dialog), HIDE_FRONT_MATTER_TOGGLE_DATA,
                     hide_front_matter_toggle);
+
+  load_remote_images_toggle =
+      gtk_check_button_new_with_label("Load remote images");
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(load_remote_images_toggle),
+                               config->load_remote_images);
+  gtk_widget_set_tooltip_text(
+      load_remote_images_toggle,
+      "Fetch http:// and https:// images using curl (off by default)");
+  gtk_grid_attach(GTK_GRID(grid), load_remote_images_toggle, 0, row++, 2, 1);
+  g_object_set_data(G_OBJECT(dialog), LOAD_REMOTE_IMAGES_TOGGLE_DATA,
+                    load_remote_images_toggle);
 
   {
     GtkWidget *separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
