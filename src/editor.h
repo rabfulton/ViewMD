@@ -7,6 +7,7 @@ typedef struct _MarkydApp MarkydApp;
 
 typedef struct _MarkydEditor {
   GtkWidget *text_view;
+  GtkWidget *scroll_parent;
   GtkTextBuffer *buffer;
   MarkydApp *app;
 

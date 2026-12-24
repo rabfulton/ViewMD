@@ -3,6 +3,8 @@
 #include "markdown.h"
 #include <string.h>
 
+#define VIEWMD_TABLE_IMAGE_WIDGETS_DATA "viewmd-table-image-widgets"
+
 static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event,
                                   gpointer user_data);
 static gboolean on_motion_notify(GtkWidget *widget, GdkEventMotion *event,
@@ -10,6 +12,9 @@ static gboolean on_motion_notify(GtkWidget *widget, GdkEventMotion *event,
 static gboolean on_leave_notify(GtkWidget *widget, GdkEventCrossing *event,
                                 gpointer user_data);
 static void on_text_view_destroyed(GtkWidget *widget, gpointer user_data);
+static void on_text_view_parent_set(GtkWidget *widget,
+                                    GtkWidget *previous_parent,
+                                    gpointer user_data);
 static void apply_markdown(MarkydEditor *self);
 static void schedule_markdown_apply(MarkydEditor *self);
 static void render_image_widgets(MarkydEditor *self);
@@ -17,6 +22,7 @@ static void render_table_widgets(MarkydEditor *self);
 static void refresh_image_widget_scales(MarkydEditor *self);
 static gboolean resolve_image_source_path(MarkydEditor *self, const gchar *src,
                                           gchar **out_path);
+static gboolean markyd_editor_open_link(MarkydEditor *self, const gchar *uri);
 static void on_text_view_size_allocate(GtkWidget *widget, GtkAllocation *allocation,
                                        gpointer user_data);
 
@@ -111,9 +117,7 @@ static gboolean scroll_to_markdown_anchor(MarkydEditor *self,
   return TRUE;
 }
 
-static void set_link_cursor(MarkydEditor *self, gboolean active) {
-  GdkWindow *win = gtk_text_view_get_window(GTK_TEXT_VIEW(self->text_view),
-                                            GTK_TEXT_WINDOW_TEXT);
+static void set_gdk_window_link_cursor(GdkWindow *win, gboolean active) {
   if (!win) {
     return;
   }
@@ -133,6 +137,12 @@ static void set_link_cursor(MarkydEditor *self, gboolean active) {
   }
 }
 
+static void set_link_cursor(MarkydEditor *self, gboolean active) {
+  GdkWindow *win = gtk_text_view_get_window(GTK_TEXT_VIEW(self->text_view),
+                                            GTK_TEXT_WINDOW_TEXT);
+  set_gdk_window_link_cursor(win, active);
+}
+
 static void apply_markdown(MarkydEditor *self) {
   if (!self || !self->buffer || !self->text_view) {
     return;
@@ -145,6 +155,20 @@ static void apply_markdown(MarkydEditor *self) {
   render_table_widgets(self);
   refresh_image_widget_scales(self);
   self->updating_tags = FALSE;
+}
+
+static gchar *build_local_image_path(MarkydEditor *self, const gchar *src) {
+  if (g_path_is_absolute(src)) {
+    return g_strdup(src);
+  }
+  const gchar *current_path = markyd_app_get_current_path(self->app);
+  if (current_path && current_path[0] != '\0') {
+    gchar *dir = g_path_get_dirname(current_path);
+    gchar *path = g_build_filename(dir, src, NULL);
+    g_free(dir);
+    return path;
+  }
+  return g_strdup(src);
 }
 
 static gboolean resolve_image_source_path(MarkydEditor *self, const gchar *src,
@@ -164,16 +188,20 @@ static gboolean resolve_image_source_path(MarkydEditor *self, const gchar *src,
     } else {
       return FALSE;
     }
-  } else if (g_path_is_absolute(src)) {
-    path = g_strdup(src);
   } else {
-    const gchar *current_path = markyd_app_get_current_path(self->app);
-    if (current_path && current_path[0] != '\0') {
-      gchar *dir = g_path_get_dirname(current_path);
-      path = g_build_filename(dir, src, NULL);
-      g_free(dir);
-    } else {
-      path = g_strdup(src);
+    path = build_local_image_path(self, src);
+    if (path && !g_file_test(path, G_FILE_TEST_EXISTS) && strchr(src, '%') != NULL) {
+      gchar *unescaped = g_uri_unescape_string(src, NULL);
+      if (unescaped) {
+        gchar *alt_path = build_local_image_path(self, unescaped);
+        g_free(unescaped);
+        if (alt_path && g_file_test(alt_path, G_FILE_TEST_EXISTS)) {
+          g_free(path);
+          path = alt_path;
+        } else {
+          g_free(alt_path);
+        }
+      }
     }
   }
 
@@ -191,16 +219,39 @@ static gboolean resolve_image_source_path(MarkydEditor *self, const gchar *src,
 
 static gint get_image_max_width(MarkydEditor *self) {
   GtkAllocation alloc;
-  gint width;
+  gint width = 0;
 
   if (!self || !self->text_view) {
     return 0;
   }
 
-  gtk_widget_get_allocation(self->text_view, &alloc);
-  width = alloc.width - gtk_text_view_get_left_margin(GTK_TEXT_VIEW(self->text_view)) -
+  if (self->scroll_parent) {
+    gtk_widget_get_allocation(self->scroll_parent, &alloc);
+    if (alloc.width > 1) {
+      width = alloc.width;
+    }
+  }
+  if (width <= 1) {
+    gtk_widget_get_allocation(self->text_view, &alloc);
+    width = alloc.width;
+  }
+
+  width = width - gtk_text_view_get_left_margin(GTK_TEXT_VIEW(self->text_view)) -
           gtk_text_view_get_right_margin(GTK_TEXT_VIEW(self->text_view)) - 24;
   return MAX(width, 64);
+}
+
+static gint get_table_image_max_width(MarkydEditor *self, guint col_count,
+                                      guint images_in_cell) {
+  gint doc_width = get_image_max_width(self);
+  guint cols = MAX(col_count, 1);
+  guint imgs = MAX(images_in_cell, 1);
+  /* Account for table grid margins (16px) and per-column cell padding + borders. */
+  gint overhead = 16 + (gint)cols * 18;
+  gint col_width = (doc_width - overhead) / (gint)cols;
+  gint cell_spacing = (gint)(imgs - 1) * 6;
+  gint img_width = (col_width - cell_spacing) / (gint)imgs;
+  return MAX(img_width, 32);
 }
 
 static void scale_image_widget(GtkWidget *widget, gint max_width) {
@@ -208,6 +259,8 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
   GdkPixbuf *orig;
   gint ow;
   gint oh;
+  gint target_w;
+  gint last_w;
 
   if (!widget || max_width <= 0) {
     return;
@@ -225,10 +278,17 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
     return;
   }
 
-  if (ow > max_width) {
-    gint nh = (gint)(((gdouble)oh * (gdouble)max_width) / (gdouble)ow);
+  target_w = MIN(ow, max_width);
+  last_w = GPOINTER_TO_INT(
+      g_object_get_data(G_OBJECT(widget), "viewmd-image-scaled-width"));
+  if (target_w == last_w) {
+    return;
+  }
+
+  if (target_w < ow) {
+    gint nh = (gint)(((gdouble)oh * (gdouble)target_w) / (gdouble)ow);
     GdkPixbuf *scaled =
-        gdk_pixbuf_scale_simple(orig, max_width, MAX(nh, 1), GDK_INTERP_BILINEAR);
+        gdk_pixbuf_scale_simple(orig, target_w, MAX(nh, 1), GDK_INTERP_BILINEAR);
     gtk_image_set_from_pixbuf(GTK_IMAGE(image), scaled);
     if (scaled) {
       g_object_unref(scaled);
@@ -236,6 +296,8 @@ static void scale_image_widget(GtkWidget *widget, gint max_width) {
   } else {
     gtk_image_set_from_pixbuf(GTK_IMAGE(image), orig);
   }
+  g_object_set_data(G_OBJECT(widget), "viewmd-image-scaled-width",
+                    GINT_TO_POINTER(target_w));
 }
 
 static void refresh_image_widget_scales(MarkydEditor *self) {
@@ -258,8 +320,160 @@ static void refresh_image_widget_scales(MarkydEditor *self) {
       if (image_widget) {
         scale_image_widget(image_widget, max_width);
       }
+    } else if (anchor &&
+               g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA) != NULL) {
+      GtkWidget *table =
+          g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+      GPtrArray *table_images =
+          table ? g_object_get_data(G_OBJECT(table), VIEWMD_TABLE_IMAGE_WIDGETS_DATA)
+                : NULL;
+      if (table_images) {
+        for (guint i = 0; i < table_images->len; i++) {
+          GtkWidget *slot = g_ptr_array_index(table_images, i);
+          guint col_count = GPOINTER_TO_UINT(
+              g_object_get_data(G_OBJECT(slot), VIEWMD_TABLE_IMAGE_COL_COUNT_DATA));
+          guint cell_images = GPOINTER_TO_UINT(
+              g_object_get_data(G_OBJECT(slot), VIEWMD_TABLE_IMAGE_CELL_IMAGES_DATA));
+          gint slot_max_width =
+              get_table_image_max_width(self, col_count, cell_images);
+          scale_image_widget(slot, slot_max_width);
+        }
+      }
     }
     gtk_text_iter_forward_char(&iter);
+  }
+}
+
+static gboolean on_linked_image_enter(GtkWidget *widget,
+                                      GdkEventCrossing *event,
+                                      gpointer user_data) {
+  (void)widget;
+  (void)user_data;
+  if (event && event->window) {
+    set_gdk_window_link_cursor(event->window, TRUE);
+  }
+  return FALSE;
+}
+
+static gboolean on_linked_image_leave(GtkWidget *widget,
+                                      GdkEventCrossing *event,
+                                      gpointer user_data) {
+  (void)widget;
+  (void)user_data;
+  if (event && event->window) {
+    set_gdk_window_link_cursor(event->window, FALSE);
+  }
+  return FALSE;
+}
+
+static gboolean on_linked_image_button_press(GtkWidget *widget,
+                                             GdkEventButton *event,
+                                             gpointer user_data) {
+  (void)widget;
+  (void)user_data;
+  return (event && event->button == 1);
+}
+
+static gboolean on_linked_image_button_release(GtkWidget *widget,
+                                               GdkEventButton *event,
+                                               gpointer user_data) {
+  MarkydEditor *self = (MarkydEditor *)user_data;
+  const gchar *href;
+  GtkAllocation alloc;
+
+  if (!self || !self->text_view || !widget || !event || event->button != 1) {
+    return FALSE;
+  }
+
+  gtk_widget_get_allocation(widget, &alloc);
+  if (event->x < 0 || event->y < 0 ||
+      event->x >= alloc.width || event->y >= alloc.height) {
+    return TRUE;
+  }
+
+  href = g_object_get_data(G_OBJECT(widget), VIEWMD_IMAGE_HREF_DATA);
+  if (href && href[0] != '\0') {
+    return markyd_editor_open_link(self, href);
+  }
+  return FALSE;
+}
+
+static void populate_image_container(MarkydEditor *self, GtkWidget *event_box,
+                                     const gchar *src, const gchar *alt,
+                                     const gchar *href, gint max_width,
+                                     gfloat fallback_xalign) {
+  gchar *path = NULL;
+  gboolean loaded_image = FALSE;
+
+  if (!self || !event_box) {
+    return;
+  }
+
+  if (resolve_image_source_path(self, src, &path)) {
+    GError *err = NULL;
+    GdkPixbuf *loaded = gdk_pixbuf_new_from_file(path, &err);
+    if (loaded) {
+      GdkPixbuf *orig = gdk_pixbuf_apply_embedded_orientation(loaded);
+      GtkWidget *image = gtk_image_new();
+      g_object_unref(loaded);
+      gtk_container_add(GTK_CONTAINER(event_box), image);
+      g_object_set_data(G_OBJECT(event_box), "viewmd-image-widget-child", image);
+      g_object_set_data_full(G_OBJECT(event_box), "viewmd-image-orig-pixbuf",
+                             orig, g_object_unref);
+      scale_image_widget(event_box, max_width);
+      loaded_image = TRUE;
+    } else if (err) {
+      g_error_free(err);
+    }
+    g_free(path);
+  }
+
+  if (!loaded_image) {
+    const gchar *text = (alt && alt[0] != '\0') ? alt : (src ? src : "");
+    GtkWidget *fallback = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(fallback), fallback_xalign);
+    gtk_label_set_yalign(GTK_LABEL(fallback), 0.5f);
+    if (href && href[0] != '\0') {
+      gchar *escaped = g_markup_escape_text(text, -1);
+      gchar *markup =
+          g_strdup_printf("<span underline=\"single\">%s</span>", escaped);
+      gtk_label_set_markup(GTK_LABEL(fallback), markup);
+      g_free(markup);
+      g_free(escaped);
+    } else {
+      gtk_label_set_text(GTK_LABEL(fallback), text);
+    }
+    gtk_style_context_add_class(gtk_widget_get_style_context(fallback),
+                                "dim-label");
+    gtk_container_add(GTK_CONTAINER(event_box), fallback);
+  }
+
+  if (href && href[0] != '\0') {
+    if (g_object_get_data(G_OBJECT(event_box), VIEWMD_IMAGE_HREF_DATA) == NULL) {
+      g_object_set_data_full(G_OBJECT(event_box), VIEWMD_IMAGE_HREF_DATA,
+                             g_strdup(href), g_free);
+    }
+    if (alt && alt[0] != '\0') {
+      gchar *tooltip = g_strdup_printf("%s\n%s", alt, href);
+      gtk_widget_set_tooltip_text(event_box, tooltip);
+      g_free(tooltip);
+    } else {
+      gtk_widget_set_tooltip_text(event_box, href);
+    }
+    gtk_widget_add_events(event_box, GDK_ENTER_NOTIFY_MASK |
+                                         GDK_LEAVE_NOTIFY_MASK |
+                                         GDK_BUTTON_PRESS_MASK |
+                                         GDK_BUTTON_RELEASE_MASK);
+    g_signal_connect(event_box, "enter-notify-event",
+                     G_CALLBACK(on_linked_image_enter), self);
+    g_signal_connect(event_box, "leave-notify-event",
+                     G_CALLBACK(on_linked_image_leave), self);
+    g_signal_connect(event_box, "button-press-event",
+                     G_CALLBACK(on_linked_image_button_press), self);
+    g_signal_connect(event_box, "button-release-event",
+                     G_CALLBACK(on_linked_image_button_release), self);
+  } else if (alt && alt[0] != '\0') {
+    gtk_widget_set_tooltip_text(event_box, alt);
   }
 }
 
@@ -285,41 +499,19 @@ static void render_image_widgets(MarkydEditor *self) {
             g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_SRC_DATA);
         const gchar *alt =
             g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ALT_DATA);
-        gchar *path = NULL;
-
-        if (resolve_image_source_path(self, src, &path)) {
-          GError *err = NULL;
-          GdkPixbuf *orig = gdk_pixbuf_new_from_file(path, &err);
-          if (orig) {
-            GtkWidget *event_box = gtk_event_box_new();
-            GtkWidget *image = gtk_image_new();
-            gtk_event_box_set_visible_window(GTK_EVENT_BOX(event_box), FALSE);
-            gtk_widget_set_halign(event_box, GTK_ALIGN_START);
-            gtk_container_add(GTK_CONTAINER(event_box), image);
-            g_object_set_data(G_OBJECT(event_box), "viewmd-image-widget-child",
-                              image);
-            g_object_set_data_full(G_OBJECT(event_box), "viewmd-image-orig-pixbuf",
-                                   orig, g_object_unref);
-            scale_image_widget(event_box, max_width);
-            image_widget = event_box;
-          } else if (err) {
-            g_error_free(err);
-          }
-        }
-
-        if (!image_widget) {
-          GtkWidget *fallback = gtk_label_new(alt && alt[0] != '\0' ? alt : src);
-          gtk_widget_set_halign(fallback, GTK_ALIGN_START);
-          gtk_style_context_add_class(gtk_widget_get_style_context(fallback),
-                                      "dim-label");
-          image_widget = fallback;
-        }
+        const gchar *href =
+            g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_HREF_DATA);
+        GtkWidget *event_box = gtk_event_box_new();
+        gtk_event_box_set_visible_window(GTK_EVENT_BOX(event_box), FALSE);
+        gtk_widget_set_halign(event_box, GTK_ALIGN_START);
+        populate_image_container(self, event_box, src, alt, href, max_width,
+                                 0.0f);
+        image_widget = event_box;
 
         gtk_text_view_add_child_at_anchor(GTK_TEXT_VIEW(self->text_view),
                                           image_widget, anchor);
         gtk_widget_show_all(image_widget);
         g_object_set_data(G_OBJECT(anchor), VIEWMD_IMAGE_WIDGET_DATA, image_widget);
-        g_free(path);
       } else {
         scale_image_widget(image_widget, max_width);
       }
@@ -372,20 +564,52 @@ gboolean markyd_editor_follow_footnote(MarkydEditor *self, const gchar *uri) {
   return TRUE;
 }
 
-static gboolean on_table_footnote_link(GtkLabel *label, const gchar *uri,
-                                      gpointer data) {
+static gboolean on_table_link_activate(GtkLabel *label, const gchar *uri,
+                                       gpointer data) {
   (void)label;
-  return markyd_editor_follow_footnote(data, uri);
+  return markyd_editor_open_link(data, uri);
 }
 
-static void connect_table_footnotes(GtkWidget *widget, MarkydEditor *self) {
+static gfloat gtk_align_to_xalign(GtkAlign align) {
+  if (align == GTK_ALIGN_END) {
+    return 1.0f;
+  }
+  if (align == GTK_ALIGN_CENTER) {
+    return 0.5f;
+  }
+  return 0.0f;
+}
+
+static void populate_table_widgets(GtkWidget *widget, MarkydEditor *self,
+                                   GPtrArray *table_images) {
+  if (g_object_get_data(G_OBJECT(widget), VIEWMD_TABLE_IMAGE_SLOT_DATA) != NULL) {
+    const gchar *src = g_object_get_data(G_OBJECT(widget), VIEWMD_IMAGE_SRC_DATA);
+    const gchar *alt = g_object_get_data(G_OBJECT(widget), VIEWMD_IMAGE_ALT_DATA);
+    const gchar *href =
+        g_object_get_data(G_OBJECT(widget), VIEWMD_IMAGE_HREF_DATA);
+    guint col_count = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(widget), VIEWMD_TABLE_IMAGE_COL_COUNT_DATA));
+    guint cell_images = GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(widget), VIEWMD_TABLE_IMAGE_CELL_IMAGES_DATA));
+    gint slot_max_width = get_table_image_max_width(self, col_count, cell_images);
+    gfloat fallback_xalign = gtk_align_to_xalign(gtk_widget_get_halign(widget));
+
+    populate_image_container(self, widget, src, alt, href, slot_max_width,
+                             fallback_xalign);
+    if (table_images) {
+      g_ptr_array_add(table_images, widget);
+    }
+    return;
+  }
+
   if (GTK_IS_LABEL(widget)) {
     gtk_label_set_track_visited_links(GTK_LABEL(widget), FALSE);
-    g_signal_connect(widget, "activate-link", G_CALLBACK(on_table_footnote_link), self);
+    g_signal_connect(widget, "activate-link",
+                     G_CALLBACK(on_table_link_activate), self);
   } else if (GTK_IS_CONTAINER(widget)) {
     GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
     for (GList *item = children; item; item = item->next)
-      connect_table_footnotes(item->data, self);
+      populate_table_widgets(item->data, self, table_images);
     g_list_free(children);
   }
 }
@@ -408,7 +632,15 @@ static void render_table_widgets(MarkydEditor *self) {
       if (!table) {
         table = markdown_create_table_widget(anchor);
         if (table) {
-          connect_table_footnotes(table, self);
+          GPtrArray *table_images = g_ptr_array_new();
+          populate_table_widgets(table, self, table_images);
+          if (table_images->len > 0) {
+            g_object_set_data_full(G_OBJECT(table), VIEWMD_TABLE_IMAGE_WIDGETS_DATA,
+                                   table_images,
+                                   (GDestroyNotify)g_ptr_array_unref);
+          } else {
+            g_ptr_array_unref(table_images);
+          }
           gtk_text_view_add_child_at_anchor(GTK_TEXT_VIEW(self->text_view), table,
                                             anchor);
           gtk_widget_show_all(table);
@@ -515,10 +747,44 @@ MarkydEditor *markyd_editor_new(MarkydApp *app) {
                    G_CALLBACK(on_leave_notify), self);
   g_signal_connect(self->text_view, "destroy",
                    G_CALLBACK(on_text_view_destroyed), self);
-  g_signal_connect(self->text_view, "size-allocate",
-                   G_CALLBACK(on_text_view_size_allocate), self);
+  g_signal_connect(self->text_view, "parent-set",
+                   G_CALLBACK(on_text_view_parent_set), self);
+  g_signal_connect_after(self->text_view, "size-allocate",
+                         G_CALLBACK(on_text_view_size_allocate), self);
 
   return self;
+}
+
+static void disconnect_scroll_parent(MarkydEditor *self) {
+  if (!self || !self->scroll_parent) {
+    return;
+  }
+  g_signal_handlers_disconnect_by_data(self->scroll_parent, self);
+  g_object_remove_weak_pointer(G_OBJECT(self->scroll_parent),
+                               (gpointer *)&self->scroll_parent);
+  self->scroll_parent = NULL;
+}
+
+static void on_text_view_parent_set(GtkWidget *widget,
+                                    GtkWidget *previous_parent,
+                                    gpointer user_data) {
+  MarkydEditor *self = (MarkydEditor *)user_data;
+  GtkWidget *parent;
+
+  (void)previous_parent;
+  if (!self || !widget) {
+    return;
+  }
+
+  disconnect_scroll_parent(self);
+  parent = gtk_widget_get_parent(widget);
+  if (parent && GTK_IS_SCROLLED_WINDOW(parent)) {
+    self->scroll_parent = parent;
+    g_object_add_weak_pointer(G_OBJECT(self->scroll_parent),
+                              (gpointer *)&self->scroll_parent);
+    g_signal_connect_after(self->scroll_parent, "size-allocate",
+                           G_CALLBACK(on_text_view_size_allocate), self);
+  }
 }
 
 static void on_text_view_size_allocate(GtkWidget *widget, GtkAllocation *allocation,
@@ -539,6 +805,7 @@ static void on_text_view_destroyed(GtkWidget *widget, gpointer user_data) {
   if (!self) {
     return;
   }
+  disconnect_scroll_parent(self);
   self->text_view = NULL;
   self->buffer = NULL;
   if (self->scroll_restore_id) {
@@ -558,6 +825,7 @@ void markyd_editor_free(MarkydEditor *self) {
   if (self->scroll_restore_id) {
     g_source_remove(self->scroll_restore_id);
   }
+  disconnect_scroll_parent(self);
   if (self->text_view) {
     /* The window may destroy the text view after this editor is freed.
        All view handlers carry this editor as user data, so disconnect them
@@ -637,13 +905,58 @@ void markyd_editor_focus(MarkydEditor *self) {
   }
 }
 
+static gboolean markyd_editor_open_link(MarkydEditor *self, const gchar *uri) {
+  gchar *url;
+  GError *error = NULL;
+
+  if (!self || !self->text_view || !uri || uri[0] == '\0') {
+    return FALSE;
+  }
+
+  if (markyd_editor_follow_footnote(self, uri)) {
+    return TRUE;
+  }
+
+  if (uri[0] == '#') {
+    gchar *fragment = g_strdup(uri + 1);
+    gchar *space = strpbrk(fragment, " \t");
+    if (space) {
+      *space = '\0';
+    }
+    if (!scroll_to_markdown_anchor(self, fragment)) {
+      g_printerr("Anchor not found: '%s'\n", uri);
+    }
+    g_free(fragment);
+    return TRUE;
+  }
+
+  if (g_uri_parse_scheme(uri) == NULL) {
+    url = g_strdup_printf("https://%s", uri);
+  } else {
+    url = g_strdup(uri);
+  }
+
+  GtkWidget *toplevel = gtk_widget_get_toplevel(self->text_view);
+  if (!gtk_show_uri_on_window(GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel)
+                                                      : NULL,
+                              url, GDK_CURRENT_TIME, &error)) {
+    if (error) {
+      g_printerr("Failed to open link '%s': %s\n", url, error->message);
+      g_clear_error(&error);
+    }
+  }
+
+  g_free(url);
+  return TRUE;
+}
+
 static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event,
                                   gpointer user_data) {
   MarkydEditor *self = (MarkydEditor *)user_data;
   GtkTextIter iter;
   gint bx, by;
   gchar *url = NULL;
-  GError *error = NULL;
+  gboolean handled;
 
   if (event->button != 1) {
     return FALSE;
@@ -658,43 +971,9 @@ static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event,
     return FALSE;
   }
 
-  if (markyd_editor_follow_footnote(self, url)) {
-    g_free(url);
-    return TRUE;
-  }
-
-  if (url[0] == '#') {
-    gchar *fragment = g_strdup(url + 1);
-    gchar *space = strpbrk(fragment, " \t");
-    if (space) {
-      *space = '\0';
-    }
-    if (!scroll_to_markdown_anchor(self, fragment)) {
-      g_printerr("Anchor not found: '%s'\n", url);
-    }
-    g_free(fragment);
-    g_free(url);
-    return TRUE;
-  }
-
-  if (g_uri_parse_scheme(url) == NULL) {
-    gchar *with_scheme = g_strdup_printf("https://%s", url);
-    g_free(url);
-    url = with_scheme;
-  }
-
-  GtkWidget *toplevel = gtk_widget_get_toplevel(widget);
-  if (!gtk_show_uri_on_window(GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel)
-                                                      : NULL,
-                              url, GDK_CURRENT_TIME, &error)) {
-    if (error) {
-      g_printerr("Failed to open link '%s': %s\n", url, error->message);
-      g_clear_error(&error);
-    }
-  }
-
+  handled = markyd_editor_open_link(self, url);
   g_free(url);
-  return TRUE;
+  return handled;
 }
 
 static gboolean on_motion_notify(GtkWidget *widget, GdkEventMotion *event,

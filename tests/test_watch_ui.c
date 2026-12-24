@@ -44,14 +44,34 @@ static void setup(Fixture *fixture, gconstpointer unused) {
   pump(250);
 }
 
+static void remove_directory_recursive(const gchar *path) {
+  if (!path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
+    return;
+  }
+  if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+    GDir *dir = g_dir_open(path, 0, NULL);
+    if (dir) {
+      const gchar *name;
+      while ((name = g_dir_read_name(dir)) != NULL) {
+        gchar *child = g_build_filename(path, name, NULL);
+        remove_directory_recursive(child);
+        g_free(child);
+      }
+      g_dir_close(dir);
+    }
+    g_rmdir(path);
+  } else {
+    g_remove(path);
+  }
+}
+
 static void teardown(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   if (fixture->application) {
     gtk_widget_destroy(fixture->application->window->window);
     markyd_app_free(fixture->application);
   }
-  g_remove(fixture->path);
-  g_rmdir(fixture->directory);
+  remove_directory_recursive(fixture->directory);
   g_free(fixture->path);
   g_free(fixture->directory);
 }
@@ -287,6 +307,292 @@ static void test_footnote_superscript_zoom(Fixture *fixture, gconstpointer unuse
   g_assert_true(gtk_text_iter_has_tag(&at, tag));
 }
 
+static void create_test_image(const gchar *path, const gchar *format,
+                              gint width, gint height, guint32 rgba) {
+  gchar *dir = g_path_get_dirname(path);
+  g_assert_cmpint(g_mkdir_with_parents(dir, 0755), ==, 0);
+  g_free(dir);
+  GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, width, height);
+  g_assert_nonnull(pixbuf);
+  gdk_pixbuf_fill(pixbuf, rgba);
+  GError *error = NULL;
+  g_assert_true(gdk_pixbuf_save(pixbuf, path, format, &error, NULL));
+  g_assert_no_error(error);
+  g_object_unref(pixbuf);
+}
+
+static void collect_table_image_slots(GtkWidget *widget, GPtrArray *out) {
+  if (g_object_get_data(G_OBJECT(widget), VIEWMD_TABLE_IMAGE_SLOT_DATA) != NULL) {
+    g_ptr_array_add(out, widget);
+    return;
+  }
+  if (!GTK_IS_CONTAINER(widget)) {
+    return;
+  }
+  GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
+  for (GList *item = children; item; item = item->next) {
+    collect_table_image_slots(item->data, out);
+  }
+  g_list_free(children);
+}
+
+static GtkWidget *find_label_with_text(GtkWidget *widget, const gchar *text) {
+  if (GTK_IS_LABEL(widget) &&
+      g_strcmp0(gtk_label_get_text(GTK_LABEL(widget)), text) == 0) {
+    return widget;
+  }
+  if (!GTK_IS_CONTAINER(widget)) {
+    return NULL;
+  }
+  GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
+  GtkWidget *found = NULL;
+  for (GList *item = children; item && !found; item = item->next) {
+    found = find_label_with_text(item->data, text);
+  }
+  g_list_free(children);
+  return found;
+}
+
+static GtkWidget *find_table_cell(GtkWidget *table_widget, gint row, gint col) {
+  GList *children = gtk_container_get_children(GTK_CONTAINER(table_widget));
+  GtkWidget *grid = children ? children->data : NULL;
+  g_list_free(children);
+  if (!GTK_IS_GRID(grid)) {
+    return NULL;
+  }
+  return gtk_grid_get_child_at(GTK_GRID(grid), col, row);
+}
+
+static void test_table_images_render_and_scale(Fixture *fixture,
+                                               gconstpointer unused) {
+  (void)unused;
+  MarkydEditor *editor = fixture->application->editor;
+  GtkWidget *win = fixture->application->window->window;
+
+  gchar *showcase1 = g_build_filename(fixture->directory, "video", "showcase.jpg", NULL);
+  gchar *showcase2 = g_build_filename(fixture->directory, "video", "showcase2.png", NULL);
+  gchar *kelp = g_build_filename(fixture->directory, "screenshots", "Kelp_forest.png", NULL);
+  gchar *vault = g_build_filename(fixture->directory, "screenshots", "Subglacial_Vault.png", NULL);
+  gchar *whale = g_build_filename(fixture->directory, "screenshots", "Whale_fall.png", NULL);
+  gchar *settings = g_build_filename(fixture->directory, "screenshots", "Settings.png", NULL);
+  gchar *icon = g_build_filename(fixture->directory, "icon.png", NULL);
+  gchar *spaced = g_build_filename(fixture->directory, "my photo.png", NULL);
+
+  create_test_image(showcase1, "jpeg", 1280, 720, 0x114488ff);
+  create_test_image(showcase2, "png", 1280, 720, 0x2266aaff);
+  create_test_image(kelp, "png", 1200, 800, 0x116633ff);
+  create_test_image(vault, "png", 1200, 800, 0x336699ff);
+  create_test_image(whale, "png", 1200, 800, 0x444466ff);
+  create_test_image(settings, "png", 1200, 800, 0x664444ff);
+  create_test_image(icon, "png", 24, 24, 0xff8800ff);
+  create_test_image(spaced, "png", 400, 200, 0x88aa22ff);
+
+  const gchar *doc =
+      "# Digital Fish Tank\n\n"
+      "| [![Watch Digital Fish Tank on YouTube](video/showcase.jpg)](https://youtu.be/H1ZKDxxBVUc) | "
+      "[![Watch The Silver Tide on YouTube](video/showcase2.png)](https://www.youtube.com/watch?v=FC4wMhVEv6Y) |\n"
+      "| :---: | :---: |\n\n"
+      "## Gallery\n\n"
+      "| The Kelp Forest | The Subglacial Vault |\n"
+      "| :---: | :---: |\n"
+      "| ![The Kelp Forest](screenshots/Kelp_forest.png) | ![The Subglacial Vault](screenshots/Subglacial_Vault.png) |\n"
+      "| **The Whale Fall** | **Biome Studio** |\n"
+      "| ![The Whale Fall](screenshots/Whale_fall.png) | ![Biome Studio](screenshots/Settings.png) |\n\n"
+      "## Mixed\n\n"
+      "| Icon | Photo | Missing |\n"
+      "| :--- | :---: | ---: |\n"
+      "| ![Badge](icon.png) Label | ![Spaced](my%20photo.png) | [![Broken Link](missing.png)](https://example.com) |\n";
+
+  gtk_window_resize(GTK_WINDOW(win), 900, 700);
+  g_assert_true(g_file_set_contents(fixture->path, doc, -1, NULL));
+  g_assert_true(markyd_app_open_file(fixture->application, fixture->path));
+  pump(300);
+
+  /* Collect all 3 table widgets from the buffer. */
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  GPtrArray *tables = g_ptr_array_new();
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      GtkWidget *table = g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+      g_assert_nonnull(table);
+      g_ptr_array_add(tables, table);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(tables->len, ==, 3);
+
+  /* Table 1: 2 linked images in a header-only table at (0,0) and (0,1). */
+  GtkWidget *table1 = g_ptr_array_index(tables, 0);
+  GtkWidget *slot0 = gtk_bin_get_child(GTK_BIN(find_table_cell(table1, 0, 0)));
+  GtkWidget *slot1 = gtk_bin_get_child(GTK_BIN(find_table_cell(table1, 0, 1)));
+  g_assert_nonnull(slot0);
+  g_assert_nonnull(slot1);
+  g_assert_nonnull(g_object_get_data(G_OBJECT(slot0), VIEWMD_TABLE_IMAGE_SLOT_DATA));
+  g_assert_nonnull(g_object_get_data(G_OBJECT(slot1), VIEWMD_TABLE_IMAGE_SLOT_DATA));
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(slot0), VIEWMD_IMAGE_HREF_DATA),
+                  ==, "https://youtu.be/H1ZKDxxBVUc");
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(slot1), VIEWMD_IMAGE_HREF_DATA),
+                  ==, "https://www.youtube.com/watch?v=FC4wMhVEv6Y");
+  GtkWidget *img0 = gtk_bin_get_child(GTK_BIN(slot0));
+  GtkWidget *img1 = gtk_bin_get_child(GTK_BIN(slot1));
+  g_assert_true(GTK_IS_IMAGE(img0));
+  g_assert_true(GTK_IS_IMAGE(img1));
+  GdkPixbuf *pb0 = gtk_image_get_pixbuf(GTK_IMAGE(img0));
+  g_assert_nonnull(pb0);
+  gint w_at_900 = gdk_pixbuf_get_width(pb0);
+  gint h_at_900 = gdk_pixbuf_get_height(pb0);
+  g_assert_cmpint(w_at_900, >, 200);
+  g_assert_cmpint(w_at_900, <, 450);
+  /* Verify 16:9 aspect ratio preserved. */
+  g_assert_cmpint(ABS(h_at_900 * 16 - w_at_900 * 9), <=, 16);
+
+  /* Table 2: 4 gallery screenshots + header/caption labels. */
+  GtkWidget *table2 = g_ptr_array_index(tables, 1);
+  GPtrArray *slots2 = g_ptr_array_new();
+  collect_table_image_slots(table2, slots2);
+  g_assert_cmpuint(slots2->len, ==, 4);
+  for (guint i = 0; i < slots2->len; i++) {
+    GtkWidget *slot = g_ptr_array_index(slots2, i);
+    g_assert_true(GTK_IS_IMAGE(gtk_bin_get_child(GTK_BIN(slot))));
+  }
+  g_assert_nonnull(find_label_with_text(table2, "The Kelp Forest"));
+  g_assert_nonnull(find_label_with_text(table2, "Biome Studio"));
+
+  /* Table 3: small icon (not upscaled), %20-encoded path, and linked fallback. */
+  GtkWidget *table3 = g_ptr_array_index(tables, 2);
+  GPtrArray *cell_icon_slots = g_ptr_array_new();
+  collect_table_image_slots(find_table_cell(table3, 1, 0), cell_icon_slots);
+  g_assert_cmpuint(cell_icon_slots->len, ==, 1);
+  GtkWidget *icon_img = gtk_bin_get_child(GTK_BIN(g_ptr_array_index(cell_icon_slots, 0)));
+  g_assert_true(GTK_IS_IMAGE(icon_img));
+  g_assert_cmpint(gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(icon_img))), ==, 24);
+  g_assert_nonnull(find_label_with_text(find_table_cell(table3, 1, 0), "Label"));
+
+  GtkWidget *spaced_slot = gtk_bin_get_child(GTK_BIN(find_table_cell(table3, 1, 1)));
+  GtkWidget *spaced_img = gtk_bin_get_child(GTK_BIN(spaced_slot));
+  g_assert_true(GTK_IS_IMAGE(spaced_img));
+
+  GtkWidget *missing_slot = gtk_bin_get_child(GTK_BIN(find_table_cell(table3, 1, 2)));
+  GtkWidget *missing_child = gtk_bin_get_child(GTK_BIN(missing_slot));
+  g_assert_true(GTK_IS_LABEL(missing_child));
+  g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(missing_child)), ==, "Broken Link");
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(missing_slot), VIEWMD_IMAGE_HREF_DATA),
+                  ==, "https://example.com");
+
+  /* Resizing the window smaller and larger rescales table images dynamically. */
+  gtk_window_resize(GTK_WINDOW(win), 500, 700);
+  pump(250);
+  gint w_at_500 = gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(img0)));
+  g_assert_cmpint(w_at_500, <, w_at_900);
+  g_assert_cmpint(w_at_500, >, 100);
+
+  gtk_window_resize(GTK_WINDOW(win), 1150, 700);
+  pump(250);
+  gint w_at_1150 = gdk_pixbuf_get_width(gtk_image_get_pixbuf(GTK_IMAGE(img0)));
+  g_assert_cmpint(w_at_1150, >, w_at_900);
+  g_assert_cmpint(w_at_1150, <=, 600);
+
+  g_ptr_array_free(cell_icon_slots, TRUE);
+  g_ptr_array_free(slots2, TRUE);
+  g_ptr_array_free(tables, TRUE);
+  g_free(showcase1);
+  g_free(showcase2);
+  g_free(kelp);
+  g_free(vault);
+  g_free(whale);
+  g_free(settings);
+  g_free(icon);
+  g_free(spaced);
+}
+
+static void test_table_image_links_and_search(Fixture *fixture,
+                                              gconstpointer unused) {
+  (void)unused;
+  MarkydWindow *window = fixture->application->window;
+  MarkydEditor *editor = fixture->application->editor;
+  gchar *thumb = g_build_filename(fixture->directory, "thumb.png", NULL);
+  create_test_image(thumb, "png", 320, 180, 0x3377bbff);
+
+  GString *source = g_string_new(
+      "| [![Jump to Target](thumb.png)](#target-section) | [Text Link](#target-section) |\n"
+      "| :---: | :---: |\n\n");
+  for (guint i = 0; i < 80; i++) {
+    g_string_append_printf(source, "Filler paragraph %u.\n\n", i);
+  }
+  g_string_append(source, "## Target Section\n\nArrived!\n");
+
+  g_assert_true(g_file_set_contents(fixture->path, source->str, -1, NULL));
+  g_assert_true(markyd_app_open_file(fixture->application, fixture->path));
+  pump(250);
+
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  GtkWidget *table = NULL;
+  while (!gtk_text_iter_equal(&iter, &end) && !table) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      table = g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_nonnull(table);
+
+  GPtrArray *slots = g_ptr_array_new();
+  collect_table_image_slots(table, slots);
+  g_assert_cmpuint(slots->len, ==, 1);
+  GtkWidget *slot = g_ptr_array_index(slots, 0);
+
+  /* Clicking the linked image navigates to #target-section. */
+  GdkEvent *ev = gdk_event_new(GDK_BUTTON_RELEASE);
+  ev->button.button = 1;
+  ev->button.x = 5;
+  ev->button.y = 5;
+  gboolean handled = FALSE;
+  g_signal_emit_by_name(slot, "button-release-event", &ev->button, &handled);
+  gdk_event_free(ev);
+  g_assert_true(handled);
+  pump(150);
+
+  GtkTextIter cursor, expected;
+  gtk_text_buffer_get_iter_at_mark(editor->buffer, &cursor,
+                                  gtk_text_buffer_get_insert(editor->buffer));
+  GtkTextMark *target = gtk_text_buffer_get_mark(editor->buffer,
+                                                 "viewmd-anchor-target-section");
+  g_assert_nonnull(target);
+  gtk_text_buffer_get_iter_at_mark(editor->buffer, &expected, target);
+  g_assert_cmpint(gtk_text_iter_get_offset(&cursor), ==,
+                  gtk_text_iter_get_offset(&expected));
+
+  /* Clicking the text link in the table also navigates to #target-section. */
+  GtkTextIter start;
+  gtk_text_buffer_get_start_iter(editor->buffer, &start);
+  gtk_text_buffer_place_cursor(editor->buffer, &start);
+  GtkWidget *text_link = find_label_with_text(table, "Text Link");
+  g_assert_nonnull(text_link);
+  handled = FALSE;
+  g_signal_emit_by_name(text_link, "activate-link", "#target-section", &handled);
+  g_assert_true(handled);
+  gtk_text_buffer_get_iter_at_mark(editor->buffer, &cursor,
+                                  gtk_text_buffer_get_insert(editor->buffer));
+  g_assert_cmpint(gtk_text_iter_get_offset(&cursor), ==,
+                  gtk_text_iter_get_offset(&expected));
+
+  /* Ctrl+F search finds and highlights the image cell by alt text. */
+  gtk_entry_set_text(GTK_ENTRY(window->search_entry), "Jump to Target");
+  pump(100);
+  GtkWidget *cell0 = find_table_cell(table, 0, 0);
+  g_assert_nonnull(cell0);
+  GtkStyleContext *style = gtk_widget_get_style_context(cell0);
+  g_assert_true(gtk_style_context_has_class(style, VIEWMD_TABLE_CELL_MATCH_CLASS));
+  g_assert_true(gtk_style_context_has_class(style, VIEWMD_TABLE_CELL_CURRENT_CLASS));
+
+  g_ptr_array_free(slots, TRUE);
+  g_string_free(source, TRUE);
+  g_free(thumb);
+}
+
 static void test_pending_restore_cleanup(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   MarkydEditor *editor = fixture->application->editor;
@@ -318,6 +624,8 @@ int main(int argc, char **argv) {
   ADD_TEST("front-matter-settings", test_front_matter_settings);
   ADD_TEST("footnote-navigation", test_footnote_navigation);
   ADD_TEST("footnote-superscript-zoom", test_footnote_superscript_zoom);
+  ADD_TEST("table-images-render-and-scale", test_table_images_render_and_scale);
+  ADD_TEST("table-image-links-and-search", test_table_image_links_and_search);
   ADD_TEST("pending-restore-cleanup", test_pending_restore_cleanup);
   gint result = g_test_run();
   g_object_unref(test_application);

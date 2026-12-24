@@ -54,11 +54,28 @@ typedef struct {
   MD_SPANTYPE type;
   guint pushed_tags;
   const FootnoteLink *footnote;
+  gchar *href;
 } SpanState;
+
+typedef enum {
+  VIEWMD_TABLE_ITEM_MARKUP,
+  VIEWMD_TABLE_ITEM_IMAGE
+} ViewmdTableItemType;
+
+typedef struct {
+  ViewmdTableItemType type;
+  gchar *text; /* Pango markup for MARKUP, alt text for IMAGE */
+  gchar *src;  /* Image source path/URI for IMAGE */
+  gchar *href; /* Optional enclosing link URL for IMAGE */
+} ViewmdTableItem;
+
+typedef struct {
+  GPtrArray *items; /* ViewmdTableItem* */
+} ViewmdTableCell;
 
 typedef struct {
   gboolean is_header;
-  GPtrArray *cells; /* gchar* */
+  GPtrArray *cells; /* ViewmdTableCell* */
 } ViewmdTableRow;
 
 typedef struct {
@@ -90,9 +107,12 @@ typedef struct {
   gboolean in_table_head;
   ViewmdTable *table_model;
   ViewmdTableRow *table_current_row;
+  ViewmdTableCell *table_current_cell;
   GString *table_cell_text;
+  gboolean table_cell_text_has_content;
+  guint table_cell_span_base;
   guint table_current_col;
-  gboolean in_image;
+  guint image_depth;
   gchar *image_src;
   GString *image_alt;
   GArray *code_blocks; /* CodeBlockRange */
@@ -106,6 +126,70 @@ typedef struct {
   gint paragraph_content_offset;
   guint paragraph_previous_newlines;
 } RenderCtx;
+
+static void span_state_clear(gpointer data) {
+  SpanState *state = (SpanState *)data;
+  if (!state) {
+    return;
+  }
+  g_free(state->href);
+  state->href = NULL;
+}
+
+static void viewmd_table_item_free(gpointer data) {
+  ViewmdTableItem *item = (ViewmdTableItem *)data;
+  if (!item) {
+    return;
+  }
+  g_free(item->text);
+  g_free(item->src);
+  g_free(item->href);
+  g_free(item);
+}
+
+static ViewmdTableCell *viewmd_table_cell_new(void) {
+  ViewmdTableCell *cell = g_new0(ViewmdTableCell, 1);
+  cell->items = g_ptr_array_new_with_free_func(viewmd_table_item_free);
+  return cell;
+}
+
+static void viewmd_table_cell_free(gpointer data) {
+  ViewmdTableCell *cell = (ViewmdTableCell *)data;
+  if (!cell) {
+    return;
+  }
+  if (cell->items) {
+    g_ptr_array_free(cell->items, TRUE);
+  }
+  g_free(cell);
+}
+
+static void viewmd_table_cell_add_markup(ViewmdTableCell *cell,
+                                         const gchar *markup) {
+  ViewmdTableItem *item;
+  if (!cell || !markup || markup[0] == '\0') {
+    return;
+  }
+  item = g_new0(ViewmdTableItem, 1);
+  item->type = VIEWMD_TABLE_ITEM_MARKUP;
+  item->text = g_strdup(markup);
+  g_ptr_array_add(cell->items, item);
+}
+
+static void viewmd_table_cell_add_image(ViewmdTableCell *cell,
+                                        const gchar *src, const gchar *alt,
+                                        const gchar *href) {
+  ViewmdTableItem *item;
+  if (!cell || !src || src[0] == '\0') {
+    return;
+  }
+  item = g_new0(ViewmdTableItem, 1);
+  item->type = VIEWMD_TABLE_ITEM_IMAGE;
+  item->src = g_strdup(src);
+  item->text = g_strdup(alt ? alt : "");
+  item->href = (href && href[0] != '\0') ? g_strdup(href) : NULL;
+  g_ptr_array_add(cell->items, item);
+}
 
 static void render_state_free(gpointer data) {
   RenderState *state = data;
@@ -800,6 +884,12 @@ static void table_capture_append(RenderCtx *ctx, const gchar *text) {
   if (!ctx || !ctx->table_cell_text || !text) {
     return;
   }
+  for (const gchar *p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+    if (!g_unichar_isspace(g_utf8_get_char(p))) {
+      ctx->table_cell_text_has_content = TRUE;
+      break;
+    }
+  }
   gchar *escaped = g_markup_escape_text(text, -1);
   g_string_append(ctx->table_cell_text, escaped);
   g_free(escaped);
@@ -832,6 +922,44 @@ static gchar *table_cell_markup_to_plain(const gchar *markup) {
   g_free(wrapped);
   if (!valid)
     g_string_assign(plain, markup);
+  return g_string_free(plain, FALSE);
+}
+
+static gchar *table_cell_to_plain(const ViewmdTableCell *cell) {
+  GString *plain;
+
+  if (!cell || !cell->items || cell->items->len == 0) {
+    return g_strdup("");
+  }
+
+  plain = g_string_new(NULL);
+  for (guint i = 0; i < cell->items->len; i++) {
+    const ViewmdTableItem *item = g_ptr_array_index(cell->items, i);
+    gchar *part = NULL;
+
+    if (!item) {
+      continue;
+    }
+
+    if (item->type == VIEWMD_TABLE_ITEM_MARKUP) {
+      part = table_cell_markup_to_plain(item->text);
+    } else if (item->type == VIEWMD_TABLE_ITEM_IMAGE && item->text &&
+               item->text[0] != '\0') {
+      part = g_strdup(item->text);
+    }
+
+    if (part) {
+      g_strstrip(part);
+      if (part[0] != '\0') {
+        if (plain->len > 0) {
+          g_string_append_c(plain, ' ');
+        }
+        g_string_append(plain, part);
+      }
+      g_free(part);
+    }
+  }
+
   return g_string_free(plain, FALSE);
 }
 
@@ -873,19 +1001,16 @@ static void table_emit_hidden_search_text(RenderCtx *ctx, ViewmdTable *table,
     }
 
     for (guint c = 0; c < table->col_count; c++) {
-      const gchar *cell_markup = "";
+      const ViewmdTableCell *cell = NULL;
       gchar *plain;
       gint cell_start;
       gint cell_end;
 
       if (c < row->cells->len) {
-        cell_markup = g_ptr_array_index(row->cells, c);
-        if (!cell_markup) {
-          cell_markup = "";
-        }
+        cell = g_ptr_array_index(row->cells, c);
       }
 
-      plain = table_cell_markup_to_plain(cell_markup);
+      plain = table_cell_to_plain(cell);
       cell_start = gtk_text_iter_get_offset(&ctx->iter);
       if (plain && plain[0] != '\0') {
         gtk_text_buffer_insert(ctx->buffer, &ctx->iter, plain, -1);
@@ -920,55 +1045,146 @@ static void table_emit_hidden_search_text(RenderCtx *ctx, ViewmdTable *table,
   ctx->trailing_newlines = saved_trailing_newlines;
 }
 
-static void table_capture_span_enter(RenderCtx *ctx, MD_SPANTYPE type) {
-  if (!ctx || !ctx->table_cell_text) {
+static void table_append_span_open(GString *out, const SpanState *span) {
+  if (!out || !span) {
     return;
   }
 
-  switch (type) {
+  if (span->footnote) {
+    if (span->footnote->target) {
+      gchar *escaped = g_markup_escape_text(span->footnote->target, -1);
+      g_string_append_printf(out, "<a href=\"%s\">", escaped);
+      g_free(escaped);
+    }
+    g_string_append(out, span->footnote->superscript
+                             ? "<sup><small><span underline=\"none\">"
+                             : "<span underline=\"none\">");
+    return;
+  }
+
+  switch (span->type) {
   case MD_SPAN_EM:
-    g_string_append(ctx->table_cell_text, "<i>");
+    g_string_append(out, "<i>");
     break;
   case MD_SPAN_STRONG:
-    g_string_append(ctx->table_cell_text, "<b>");
+    g_string_append(out, "<b>");
     break;
   case MD_SPAN_CODE:
-    g_string_append(ctx->table_cell_text, "<span font_family='monospace'>");
+    g_string_append(out, "<span font_family='monospace'>");
     break;
   case MD_SPAN_DEL:
-    g_string_append(ctx->table_cell_text, "<s>");
+    g_string_append(out, "<s>");
     break;
   case MD_SPAN_A:
-    g_string_append(ctx->table_cell_text, "<u>");
+    if (span->href && span->href[0] != '\0') {
+      gchar *escaped = g_markup_escape_text(span->href, -1);
+      g_string_append_printf(out, "<a href=\"%s\">", escaped);
+      g_free(escaped);
+    } else {
+      g_string_append(out, "<u>");
+    }
     break;
   default:
     break;
   }
 }
 
-static void table_capture_span_leave(RenderCtx *ctx, MD_SPANTYPE type) {
+static void table_append_span_close(GString *out, const SpanState *span) {
+  if (!out || !span) {
+    return;
+  }
+
+  if (span->footnote) {
+    g_string_append(out, span->footnote->superscript ? "</span></small></sup>"
+                                                     : "</span>");
+    if (span->footnote->target) {
+      g_string_append(out, "</a>");
+    }
+    return;
+  }
+
+  switch (span->type) {
+  case MD_SPAN_EM:
+    g_string_append(out, "</i>");
+    break;
+  case MD_SPAN_STRONG:
+    g_string_append(out, "</b>");
+    break;
+  case MD_SPAN_CODE:
+    g_string_append(out, "</span>");
+    break;
+  case MD_SPAN_DEL:
+    g_string_append(out, "</s>");
+    break;
+  case MD_SPAN_A:
+    if (span->href && span->href[0] != '\0') {
+      g_string_append(out, "</a>");
+    } else {
+      g_string_append(out, "</u>");
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+static const gchar *find_enclosing_link_href(RenderCtx *ctx, guint base_index,
+                                             guint limit_len) {
+  if (!ctx || !ctx->span_stack) {
+    return NULL;
+  }
+  guint len = MIN(limit_len, ctx->span_stack->len);
+  for (guint i = len; i > base_index; i--) {
+    const SpanState *span = &g_array_index(ctx->span_stack, SpanState, i - 1);
+    if (span->type == MD_SPAN_A) {
+      if (span->footnote && span->footnote->target &&
+          span->footnote->target[0] != '\0') {
+        return span->footnote->target;
+      }
+      if (span->href && span->href[0] != '\0') {
+        return span->href;
+      }
+    }
+  }
+  return NULL;
+}
+
+static void table_flush_cell_markup(RenderCtx *ctx, guint active_span_limit) {
+  if (!ctx || !ctx->table_current_cell || !ctx->table_cell_text) {
+    return;
+  }
+
+  if (ctx->table_cell_text_has_content) {
+    guint limit = MIN(active_span_limit, ctx->span_stack->len);
+    for (guint i = limit; i > ctx->table_cell_span_base; i--) {
+      const SpanState *span = &g_array_index(ctx->span_stack, SpanState, i - 1);
+      table_append_span_close(ctx->table_cell_text, span);
+    }
+
+    gchar *markup = g_strdup(ctx->table_cell_text->str);
+    g_strstrip(markup);
+    if (markup[0] != '\0') {
+      viewmd_table_cell_add_markup(ctx->table_current_cell, markup);
+    }
+    g_free(markup);
+  }
+
+  g_string_set_size(ctx->table_cell_text, 0);
+  ctx->table_cell_text_has_content = FALSE;
+}
+
+static void table_reopen_cell_spans(RenderCtx *ctx, guint active_span_limit) {
   if (!ctx || !ctx->table_cell_text) {
     return;
   }
 
-  switch (type) {
-  case MD_SPAN_EM:
-    g_string_append(ctx->table_cell_text, "</i>");
-    break;
-  case MD_SPAN_STRONG:
-    g_string_append(ctx->table_cell_text, "</b>");
-    break;
-  case MD_SPAN_CODE:
-    g_string_append(ctx->table_cell_text, "</span>");
-    break;
-  case MD_SPAN_DEL:
-    g_string_append(ctx->table_cell_text, "</s>");
-    break;
-  case MD_SPAN_A:
-    g_string_append(ctx->table_cell_text, "</u>");
-    break;
-  default:
-    break;
+  g_string_set_size(ctx->table_cell_text, 0);
+  ctx->table_cell_text_has_content = FALSE;
+
+  guint limit = MIN(active_span_limit, ctx->span_stack->len);
+  for (guint i = ctx->table_cell_span_base; i < limit; i++) {
+    const SpanState *span = &g_array_index(ctx->span_stack, SpanState, i);
+    table_append_span_open(ctx->table_cell_text, span);
   }
 }
 
@@ -979,7 +1195,7 @@ static void table_start_row(RenderCtx *ctx) {
   }
   row = g_new0(ViewmdTableRow, 1);
   row->is_header = ctx->in_table_head;
-  row->cells = g_ptr_array_new_with_free_func(g_free);
+  row->cells = g_ptr_array_new_with_free_func(viewmd_table_cell_free);
   g_ptr_array_add(ctx->table_model->rows, row);
   ctx->table_current_row = row;
   ctx->table_current_col = 0;
@@ -991,10 +1207,17 @@ static void table_start_cell(RenderCtx *ctx, void *detail) {
     return;
   }
 
+  if (ctx->table_current_cell) {
+    viewmd_table_cell_free(ctx->table_current_cell);
+  }
+  ctx->table_current_cell = viewmd_table_cell_new();
+
   if (ctx->table_cell_text) {
     g_string_free(ctx->table_cell_text, TRUE);
   }
   ctx->table_cell_text = g_string_new(NULL);
+  ctx->table_cell_text_has_content = FALSE;
+  ctx->table_cell_span_base = ctx->span_stack ? ctx->span_stack->len : 0;
 
   if (ctx->table_model && ctx->table_current_col < ctx->table_model->aligns->len) {
     g_array_index(ctx->table_model->aligns, MD_ALIGN, ctx->table_current_col) =
@@ -1003,15 +1226,17 @@ static void table_start_cell(RenderCtx *ctx, void *detail) {
 }
 
 static void table_finish_cell(RenderCtx *ctx) {
-  gchar *cell;
-  if (!ctx || !ctx->table_current_row || !ctx->table_cell_text) {
+  if (!ctx || !ctx->table_current_row || !ctx->table_current_cell) {
     return;
   }
-  cell = g_strdup(ctx->table_cell_text->str);
-  g_strstrip(cell);
-  g_ptr_array_add(ctx->table_current_row->cells, cell);
-  g_string_free(ctx->table_cell_text, TRUE);
-  ctx->table_cell_text = NULL;
+  table_flush_cell_markup(ctx, ctx->span_stack ? ctx->span_stack->len : 0);
+  g_ptr_array_add(ctx->table_current_row->cells, ctx->table_current_cell);
+  ctx->table_current_cell = NULL;
+  if (ctx->table_cell_text) {
+    g_string_free(ctx->table_cell_text, TRUE);
+    ctx->table_cell_text = NULL;
+  }
+  ctx->table_cell_text_has_content = FALSE;
   ctx->table_current_col++;
 }
 
@@ -1020,7 +1245,7 @@ static void table_finish_row(RenderCtx *ctx) {
     return;
   }
   while (ctx->table_current_row->cells->len < ctx->table_model->col_count) {
-    g_ptr_array_add(ctx->table_current_row->cells, g_strdup(""));
+    g_ptr_array_add(ctx->table_current_row->cells, viewmd_table_cell_new());
   }
   ctx->table_current_row = NULL;
 }
@@ -1049,7 +1274,7 @@ static void table_emit_anchor(RenderCtx *ctx) {
   ctx->table_model = NULL;
 }
 
-static void image_emit_anchor(RenderCtx *ctx) {
+static void image_emit_anchor(RenderCtx *ctx, const gchar *href) {
   GtkTextChildAnchor *anchor;
   gchar *alt = NULL;
 
@@ -1069,6 +1294,11 @@ static void image_emit_anchor(RenderCtx *ctx) {
     alt = g_strdup("");
   }
   g_object_set_data_full(G_OBJECT(anchor), VIEWMD_IMAGE_ALT_DATA, alt, g_free);
+
+  if (href && href[0] != '\0') {
+    g_object_set_data_full(G_OBJECT(anchor), VIEWMD_IMAGE_HREF_DATA,
+                           g_strdup(href), g_free);
+  }
 
   /* Keep following markdown on a new visual line after embedded images. */
   insert_cstr(ctx, "\n");
@@ -1348,19 +1578,43 @@ static void join_footnote_backlink(RenderCtx *ctx) {
 
 static int on_enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
   RenderCtx *ctx = (RenderCtx *)userdata;
-  SpanState state = {type, 0, NULL};
-  gboolean capture_cell = (ctx && ctx->table_cell_text);
+  SpanState state = {type, 0, NULL, NULL};
+  gboolean capture_cell = (ctx && ctx->table_current_cell && ctx->table_cell_text);
 
   g_array_append_val(ctx->span_stack, state);
+
+  /* Ignore nested formatting/spans inside image alt text; only capture text. */
+  if (ctx->image_depth > 0) {
+    if (type == MD_SPAN_IMG) {
+      ctx->image_depth++;
+    }
+    return 0;
+  }
+
+  if (type == MD_SPAN_IMG) {
+    MD_SPAN_IMG_DETAIL *img = (MD_SPAN_IMG_DETAIL *)detail;
+    if (capture_cell) {
+      table_flush_cell_markup(ctx, ctx->span_stack->len - 1);
+    }
+    g_free(ctx->image_src);
+    ctx->image_src = attr_to_string(img ? &img->src : NULL);
+    if (!ctx->image_alt) {
+      ctx->image_alt = g_string_new(NULL);
+    } else {
+      g_string_set_size(ctx->image_alt, 0);
+    }
+    ctx->image_depth = 1;
+    return 0;
+  }
 
   if (type == MD_SPAN_A) {
     MD_SPAN_A_DETAIL *a = detail;
     gchar *href = attr_to_string(a ? &a->href : NULL);
     const FootnoteLink *footnote = footnotes_lookup_link(ctx->footnotes, href);
-    g_free(href);
+    SpanState *span = &g_array_index(ctx->span_stack, SpanState,
+                                     ctx->span_stack->len - 1);
     if (footnote) {
-      SpanState *span = &g_array_index(ctx->span_stack, SpanState,
-                                       ctx->span_stack->len - 1);
+      g_free(href);
       span->footnote = footnote;
       if (!footnote->anchor && footnote->target)
         join_footnote_backlink(ctx);
@@ -1373,13 +1627,7 @@ static int on_enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
         return 0;
       }
       if (capture_cell) {
-        if (footnote->target) {
-          gchar *escaped = g_markup_escape_text(footnote->target, -1);
-          g_string_append_printf(ctx->table_cell_text, "<a href=\"%s\">", escaped);
-          g_free(escaped);
-        }
-        g_string_append(ctx->table_cell_text, footnote->superscript
-            ? "<sup><small><span underline=\"none\">" : "<span underline=\"none\">");
+        table_append_span_open(ctx->table_cell_text, span);
       } else {
         if (footnote->superscript)
           push_active_tag_by_name(ctx, TAG_FOOTNOTE_REFERENCE, &span->pushed_tags);
@@ -1394,10 +1642,18 @@ static int on_enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
       }
       return 0;
     }
+
+    if (href && href[0] != '\0') {
+      span->href = href;
+    } else {
+      g_free(href);
+    }
   }
 
   if (capture_cell) {
-    table_capture_span_enter(ctx, type);
+    SpanState *span = &g_array_index(ctx->span_stack, SpanState,
+                                     ctx->span_stack->len - 1);
+    table_append_span_open(ctx->table_cell_text, span);
     return 0;
   }
 
@@ -1431,32 +1687,14 @@ static int on_enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
     break;
 
   case MD_SPAN_A: {
-    MD_SPAN_A_DETAIL *a = (MD_SPAN_A_DETAIL *)detail;
-    gchar *href = attr_to_string(a ? &a->href : NULL);
+    SpanState *span = &g_array_index(ctx->span_stack, SpanState,
+                                     ctx->span_stack->len - 1);
     GtkTextTag *url_tag = gtk_text_buffer_create_tag(ctx->buffer, NULL, NULL);
     g_ptr_array_add(ctx->render_state->link_tags, g_object_ref(url_tag));
-    g_object_set_data_full(G_OBJECT(url_tag), VIEWMD_LINK_URL_DATA, href, g_free);
-    push_active_tag_by_name(ctx, TAG_LINK,
-                            &g_array_index(ctx->span_stack, SpanState,
-                                           ctx->span_stack->len - 1)
-                                 .pushed_tags);
-    push_active_tag(ctx, url_tag,
-                    &g_array_index(ctx->span_stack, SpanState,
-                                   ctx->span_stack->len - 1)
-                         .pushed_tags);
-    break;
-  }
-
-  case MD_SPAN_IMG: {
-    MD_SPAN_IMG_DETAIL *img = (MD_SPAN_IMG_DETAIL *)detail;
-    g_free(ctx->image_src);
-    ctx->image_src = attr_to_string(img ? &img->src : NULL);
-    if (!ctx->image_alt) {
-      ctx->image_alt = g_string_new(NULL);
-    } else {
-      g_string_set_size(ctx->image_alt, 0);
-    }
-    ctx->in_image = TRUE;
+    g_object_set_data_full(G_OBJECT(url_tag), VIEWMD_LINK_URL_DATA,
+                           g_strdup(span->href ? span->href : ""), g_free);
+    push_active_tag_by_name(ctx, TAG_LINK, &span->pushed_tags);
+    push_active_tag(ctx, url_tag, &span->pushed_tags);
     break;
   }
 
@@ -1470,34 +1708,55 @@ static int on_enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
 static int on_leave_span(MD_SPANTYPE type, void *detail, void *userdata) {
   RenderCtx *ctx = (RenderCtx *)userdata;
   (void)detail;
+  (void)type;
 
-  if (ctx->span_stack->len > 0) {
-    SpanState state =
-        g_array_index(ctx->span_stack, SpanState, ctx->span_stack->len - 1);
-    if (state.type == MD_SPAN_IMG && ctx->in_image) {
-      image_emit_anchor(ctx);
-      ctx->in_image = FALSE;
-      g_free(ctx->image_src);
-      ctx->image_src = NULL;
-      if (ctx->image_alt) {
-        g_string_set_size(ctx->image_alt, 0);
-      }
-    }
-    if (ctx->table_cell_text) {
-      if (state.footnote) {
-        g_string_append(ctx->table_cell_text,
-            state.footnote->superscript ? "</span></small></sup>" : "</span>");
-        if (state.footnote->target)
-          g_string_append(ctx->table_cell_text, "</a>");
-      } else {
-        table_capture_span_leave(ctx, state.type);
-      }
-    }
-    pop_active_tags(ctx, state.pushed_tags);
-    g_array_set_size(ctx->span_stack, ctx->span_stack->len - 1);
+  if (ctx->span_stack->len == 0) {
+    return 0;
   }
 
-  (void)type;
+  guint top_index = ctx->span_stack->len - 1;
+  SpanState *state = &g_array_index(ctx->span_stack, SpanState, top_index);
+  guint pushed_tags = state->pushed_tags;
+
+  if (ctx->image_depth > 0) {
+    if (state->type == MD_SPAN_IMG) {
+      ctx->image_depth--;
+      if (ctx->image_depth == 0) {
+        if (ctx->table_current_cell && ctx->table_cell_text) {
+          const gchar *href =
+              find_enclosing_link_href(ctx, ctx->table_cell_span_base, top_index);
+          if (ctx->image_src && ctx->image_src[0] != '\0') {
+            viewmd_table_cell_add_image(ctx->table_current_cell, ctx->image_src,
+                                        ctx->image_alt ? ctx->image_alt->str : "",
+                                        href);
+            table_reopen_cell_spans(ctx, top_index);
+          } else {
+            table_reopen_cell_spans(ctx, top_index);
+            if (ctx->image_alt && ctx->image_alt->len > 0) {
+              table_capture_append(ctx, ctx->image_alt->str);
+            }
+          }
+        } else {
+          const gchar *href = find_enclosing_link_href(ctx, 0, top_index);
+          image_emit_anchor(ctx, href);
+        }
+        g_free(ctx->image_src);
+        ctx->image_src = NULL;
+        if (ctx->image_alt) {
+          g_string_set_size(ctx->image_alt, 0);
+        }
+      }
+    }
+    pop_active_tags(ctx, pushed_tags);
+    g_array_set_size(ctx->span_stack, top_index);
+    return 0;
+  }
+
+  if (ctx->table_current_cell && ctx->table_cell_text) {
+    table_append_span_close(ctx->table_cell_text, state);
+  }
+  pop_active_tags(ctx, pushed_tags);
+  g_array_set_size(ctx->span_stack, top_index);
 
   return 0;
 }
@@ -1516,7 +1775,7 @@ static int on_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
   if (ctx->list_item_prefix_pending && rendered[0] != '\0') {
     ctx->list_item_prefix_pending = FALSE;
   }
-  if (ctx->in_image) {
+  if (ctx->image_depth > 0) {
     if (!ctx->image_alt) {
       ctx->image_alt = g_string_new(NULL);
     }
@@ -1664,6 +1923,77 @@ static gfloat align_to_xalign(MD_ALIGN align) {
   }
 }
 
+static GtkAlign align_to_gtk_align(MD_ALIGN align) {
+  switch (align) {
+  case MD_ALIGN_RIGHT:
+    return GTK_ALIGN_END;
+  case MD_ALIGN_CENTER:
+    return GTK_ALIGN_CENTER;
+  case MD_ALIGN_LEFT:
+  case MD_ALIGN_DEFAULT:
+  default:
+    return GTK_ALIGN_START;
+  }
+}
+
+static GtkWidget *create_table_label(const gchar *text, gboolean is_header,
+                                     MD_ALIGN align) {
+  GtkWidget *label = gtk_label_new(NULL);
+  const gchar *content = text ? text : "";
+
+  gtk_style_context_add_class(gtk_widget_get_style_context(label),
+                              "viewmd-table-label");
+  gtk_label_set_xalign(GTK_LABEL(label), align_to_xalign(align));
+  gtk_label_set_yalign(GTK_LABEL(label), 0.5f);
+  gtk_label_set_line_wrap(GTK_LABEL(label), FALSE);
+  gtk_label_set_selectable(GTK_LABEL(label), FALSE);
+
+  if (is_header && content[0] != '\0') {
+    gchar *markup = g_strdup_printf("<b>%s</b>", content);
+    gtk_label_set_markup(GTK_LABEL(label), markup);
+    g_free(markup);
+  } else {
+    gtk_label_set_markup(GTK_LABEL(label), content);
+  }
+
+  return label;
+}
+
+static GtkWidget *create_table_image_slot(const ViewmdTableItem *item,
+                                          guint col_count,
+                                          guint images_in_cell,
+                                          MD_ALIGN align) {
+  GtkWidget *slot = gtk_event_box_new();
+  gtk_event_box_set_visible_window(GTK_EVENT_BOX(slot), FALSE);
+  gtk_style_context_add_class(gtk_widget_get_style_context(slot),
+                              "viewmd-table-image");
+  gtk_widget_set_halign(slot, align_to_gtk_align(align));
+  gtk_widget_set_valign(slot, GTK_ALIGN_CENTER);
+
+  g_object_set_data(G_OBJECT(slot), VIEWMD_TABLE_IMAGE_SLOT_DATA,
+                    GINT_TO_POINTER(1));
+  g_object_set_data_full(G_OBJECT(slot), VIEWMD_IMAGE_SRC_DATA,
+                         g_strdup(item->src ? item->src : ""), g_free);
+  g_object_set_data_full(G_OBJECT(slot), VIEWMD_IMAGE_ALT_DATA,
+                         g_strdup(item->text ? item->text : ""), g_free);
+  if (item->href && item->href[0] != '\0') {
+    g_object_set_data_full(G_OBJECT(slot), VIEWMD_IMAGE_HREF_DATA,
+                           g_strdup(item->href), g_free);
+  }
+  g_object_set_data(G_OBJECT(slot), VIEWMD_TABLE_IMAGE_COL_COUNT_DATA,
+                    GUINT_TO_POINTER(MAX(col_count, 1)));
+  g_object_set_data(G_OBJECT(slot), VIEWMD_TABLE_IMAGE_CELL_IMAGES_DATA,
+                    GUINT_TO_POINTER(MAX(images_in_cell, 1)));
+  return slot;
+}
+
+static void apply_table_cell_padding(GtkWidget *widget, gboolean is_header) {
+  gtk_widget_set_margin_start(widget, 8);
+  gtk_widget_set_margin_end(widget, 8);
+  gtk_widget_set_margin_top(widget, is_header ? 6 : 5);
+  gtk_widget_set_margin_bottom(widget, is_header ? 6 : 5);
+}
+
 GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor) {
   ViewmdTable *table;
   GtkWidget *wrapper;
@@ -1703,17 +2033,18 @@ GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor) {
 
     for (guint c = 0; c < table->col_count; c++) {
       GtkWidget *cell = gtk_event_box_new();
-      GtkWidget *label = gtk_label_new(NULL);
-      const gchar *text = "";
-      gchar *markup = NULL;
+      const ViewmdTableCell *model_cell =
+          (c < row->cells->len) ? g_ptr_array_index(row->cells, c) : NULL;
       MD_ALIGN align = (c < table->aligns->len)
                            ? g_array_index(table->aligns, MD_ALIGN, c)
                            : MD_ALIGN_DEFAULT;
+      guint item_count = (model_cell && model_cell->items) ? model_cell->items->len : 0;
+      guint image_count = 0;
 
-      if (c < row->cells->len) {
-        text = g_ptr_array_index(row->cells, c);
-        if (!text) {
-          text = "";
+      for (guint i = 0; i < item_count; i++) {
+        const ViewmdTableItem *item = g_ptr_array_index(model_cell->items, i);
+        if (item && item->type == VIEWMD_TABLE_ITEM_IMAGE) {
+          image_count++;
         }
       }
 
@@ -1727,27 +2058,48 @@ GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor) {
                         GINT_TO_POINTER((gint)r));
       g_object_set_data(G_OBJECT(cell), VIEWMD_TABLE_CELL_COL_DATA,
                         GINT_TO_POINTER((gint)c));
-      gtk_style_context_add_class(gtk_widget_get_style_context(label),
-                                  "viewmd-table-label");
       gtk_widget_set_hexpand(cell, FALSE);
       gtk_widget_set_vexpand(cell, FALSE);
-      gtk_container_add(GTK_CONTAINER(cell), label);
 
-      gtk_label_set_xalign(GTK_LABEL(label), align_to_xalign(align));
-      gtk_label_set_yalign(GTK_LABEL(label), 0.5f);
-      gtk_label_set_line_wrap(GTK_LABEL(label), FALSE);
-      gtk_label_set_selectable(GTK_LABEL(label), FALSE);
-      gtk_widget_set_margin_start(label, 8);
-      gtk_widget_set_margin_end(label, 8);
-      gtk_widget_set_margin_top(label, row->is_header ? 6 : 5);
-      gtk_widget_set_margin_bottom(label, row->is_header ? 6 : 5);
-
-      if (row->is_header) {
-        markup = g_strdup_printf("<b>%s</b>", text);
-        gtk_label_set_markup(GTK_LABEL(label), markup);
-        g_free(markup);
+      if (image_count == 0 && item_count <= 1) {
+        const gchar *text = "";
+        if (item_count == 1) {
+          const ViewmdTableItem *item = g_ptr_array_index(model_cell->items, 0);
+          if (item && item->text) {
+            text = item->text;
+          }
+        }
+        GtkWidget *label = create_table_label(text, row->is_header, align);
+        apply_table_cell_padding(label, row->is_header);
+        gtk_container_add(GTK_CONTAINER(cell), label);
+      } else if (item_count == 1) {
+        const ViewmdTableItem *item = g_ptr_array_index(model_cell->items, 0);
+        GtkWidget *slot =
+            create_table_image_slot(item, table->col_count, image_count, align);
+        apply_table_cell_padding(slot, row->is_header);
+        gtk_container_add(GTK_CONTAINER(cell), slot);
       } else {
-        gtk_label_set_markup(GTK_LABEL(label), text);
+        GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_halign(box, align_to_gtk_align(align));
+        gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+        apply_table_cell_padding(box, row->is_header);
+
+        for (guint i = 0; i < item_count; i++) {
+          const ViewmdTableItem *item = g_ptr_array_index(model_cell->items, i);
+          if (!item) {
+            continue;
+          }
+          if (item->type == VIEWMD_TABLE_ITEM_IMAGE) {
+            GtkWidget *slot = create_table_image_slot(item, table->col_count,
+                                                      image_count, align);
+            gtk_box_pack_start(GTK_BOX(box), slot, FALSE, FALSE, 0);
+          } else {
+            GtkWidget *label =
+                create_table_label(item->text, row->is_header, align);
+            gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+          }
+        }
+        gtk_container_add(GTK_CONTAINER(cell), box);
       }
 
       gtk_grid_attach(GTK_GRID(grid), cell, (gint)c, (gint)r, 1, 1);
@@ -1778,6 +2130,7 @@ void markdown_apply_tags(GtkTextBuffer *buffer, const gchar *source) {
   ctx.active_tags = g_ptr_array_new();
   ctx.block_stack = g_array_new(FALSE, FALSE, sizeof(BlockState));
   ctx.span_stack = g_array_new(FALSE, FALSE, sizeof(SpanState));
+  g_array_set_clear_func(ctx.span_stack, span_state_clear);
   ctx.list_stack = g_array_new(FALSE, FALSE, sizeof(ListState));
   ctx.code_blocks = g_array_new(FALSE, FALSE, sizeof(CodeBlockRange));
   ctx.anchor_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -1809,6 +2162,9 @@ void markdown_apply_tags(GtkTextBuffer *buffer, const gchar *source) {
     apply_code_highlighting(buffer, ctx.code_blocks);
   }
 
+  if (ctx.table_current_cell) {
+    viewmd_table_cell_free(ctx.table_current_cell);
+  }
   if (ctx.table_cell_text) {
     g_string_free(ctx.table_cell_text, TRUE);
   }

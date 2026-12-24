@@ -554,6 +554,125 @@ static void test_footnotes_boundaries(void) {
   g_object_unref(buffer);
 }
 
+static void test_linked_image_anchor(void) {
+  GtkTextBuffer *buffer = new_buffer();
+  GtkTextIter at;
+  GtkTextChildAnchor *anchor;
+
+  markdown_apply_tags(buffer,
+      "[![Watch Demo](video/showcase.jpg)](https://youtu.be/H1ZKDxxBVUc)");
+  gtk_text_buffer_get_start_iter(buffer, &at);
+  anchor = gtk_text_iter_get_child_anchor(&at);
+  g_assert_nonnull(anchor);
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_SRC_DATA),
+                  ==, "video/showcase.jpg");
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ALT_DATA),
+                  ==, "Watch Demo");
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_HREF_DATA),
+                  ==, "https://youtu.be/H1ZKDxxBVUc");
+
+  markdown_apply_tags(buffer, "![**Bold** and *italic*](img.png)");
+  gtk_text_buffer_get_start_iter(buffer, &at);
+  anchor = gtk_text_iter_get_child_anchor(&at);
+  g_assert_nonnull(anchor);
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_SRC_DATA),
+                  ==, "img.png");
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ALT_DATA),
+                  ==, "Bold and italic");
+  g_assert_null(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_HREF_DATA));
+  g_object_unref(buffer);
+}
+
+static void test_table_images_search_index(void) {
+  GtkTextBuffer *buffer = new_buffer();
+  const gchar *doc =
+      "# Digital Fish Tank\n\n"
+      "| [![Watch Digital Fish Tank on YouTube](video/showcase.jpg)](https://youtu.be/H1ZKDxxBVUc) | "
+      "[![Watch The Silver Tide on YouTube](video/showcase2.png)](https://www.youtube.com/watch?v=FC4wMhVEv6Y) |\n"
+      "| :---: | :---: |\n\n"
+      "## Gallery\n\n"
+      "| The Kelp Forest | The Subglacial Vault |\n"
+      "| :---: | :---: |\n"
+      "| ![The Kelp Forest](screenshots/Kelp_forest.png) | ![The Subglacial Vault](screenshots/Subglacial_Vault.png) |\n"
+      "| **The Whale Fall** | **Biome Studio** |\n"
+      "| ![The Whale Fall](screenshots/Whale_fall.png) | ![Biome Studio](screenshots/Settings.png) |\n";
+
+  markdown_apply_tags(buffer, doc);
+
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(buffer, &iter, &end);
+  GPtrArray *tables = g_ptr_array_new();
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      g_ptr_array_add(tables, anchor);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(tables->len, ==, 2);
+
+  /* Table 1: header-only table with linked images. */
+  ViewmdTableSearchIndex *index1 = g_object_get_data(
+      G_OBJECT(g_ptr_array_index(tables, 0)), VIEWMD_TABLE_SEARCH_INDEX_DATA);
+  g_assert_nonnull(index1);
+  g_assert_cmpuint(index1->cells->len, ==, 2);
+  ViewmdTableSearchCellRange *c0 =
+      &g_array_index(index1->cells, ViewmdTableSearchCellRange, 0);
+  ViewmdTableSearchCellRange *c1 =
+      &g_array_index(index1->cells, ViewmdTableSearchCellRange, 1);
+  g_assert_cmpint(c0->row, ==, 0);
+  g_assert_cmpint(c0->col, ==, 0);
+  g_assert_cmpint(c1->row, ==, 0);
+  g_assert_cmpint(c1->col, ==, 1);
+
+  /* Table 2: 4 rows x 2 cols gallery. */
+  ViewmdTableSearchIndex *index2 = g_object_get_data(
+      G_OBJECT(g_ptr_array_index(tables, 1)), VIEWMD_TABLE_SEARCH_INDEX_DATA);
+  g_assert_nonnull(index2);
+  g_assert_cmpuint(index2->cells->len, ==, 8);
+
+  /* Hidden buffer text includes alt text, never paths, URLs, or markup tags. */
+  gtk_text_buffer_get_bounds(buffer, &iter, &end);
+  gchar *hidden = gtk_text_buffer_get_text(buffer, &iter, &end, TRUE);
+  g_assert_nonnull(strstr(hidden, "Watch Digital Fish Tank on YouTube"));
+  g_assert_nonnull(strstr(hidden, "Watch The Silver Tide on YouTube"));
+  g_assert_nonnull(strstr(hidden, "The Whale Fall"));
+  g_assert_nonnull(strstr(hidden, "Biome Studio"));
+  g_assert_null(strstr(hidden, "video/showcase.jpg"));
+  g_assert_null(strstr(hidden, "screenshots/Kelp_forest.png"));
+  g_assert_null(strstr(hidden, "https://youtu.be"));
+  g_assert_null(strstr(hidden, "<a href"));
+  g_free(hidden);
+  g_ptr_array_free(tables, TRUE);
+  g_object_unref(buffer);
+}
+
+static void test_table_images_mixed_and_edge_cases(void) {
+  GtkTextBuffer *buffer = new_buffer();
+  const gchar *doc =
+      "| Col A | Col B |\n"
+      "| --- | --- |\n"
+      "| **Before ![icon](icon.png) after** | [Go ![arrow](a.png) now](https://example.com/?a=1&b=2) |\n"
+      "| ![**Kelp** *Forest*](kelp.png) | ![](noalt.png) |\n"
+      "| [![Fallback]()](https://example.com) | [Plain &amp; Link](https://example.com/?x=1&amp;y=2) |\n";
+
+  markdown_apply_tags(buffer, doc);
+  GtkTextIter start, end;
+  gtk_text_buffer_get_bounds(buffer, &start, &end);
+  gchar *hidden = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+  g_assert_nonnull(strstr(hidden, "Before icon after"));
+  g_assert_nonnull(strstr(hidden, "Go arrow now"));
+  g_assert_nonnull(strstr(hidden, "Kelp Forest"));
+  g_assert_nonnull(strstr(hidden, "Fallback"));
+  g_assert_nonnull(strstr(hidden, "Plain & Link"));
+  g_assert_null(strstr(hidden, "noalt.png"));
+  g_assert_null(strstr(hidden, "icon.png"));
+  g_assert_null(strstr(hidden, "https://example.com"));
+  g_assert_null(strstr(hidden, "<a href"));
+  g_free(hidden);
+  g_object_unref(buffer);
+}
+
 static void test_footnotes_fence_lengths(void) {
   for (guint length = 3; length <= 10; length++) {
     gchar *fence = g_strnfill(length, '`');
@@ -593,6 +712,9 @@ int main(int argc, char **argv) {
   g_test_add_func("/markdown/entities/code", test_entities_in_code);
   g_test_add_func("/markdown/entities/attributes", test_entity_attributes);
   g_test_add_func("/markdown/entities/headings-and-tables", test_entities_in_headings_and_tables);
+  g_test_add_func("/markdown/images/linked-anchor", test_linked_image_anchor);
+  g_test_add_func("/markdown/tables/images-search-index", test_table_images_search_index);
+  g_test_add_func("/markdown/tables/images-mixed-edge-cases", test_table_images_mixed_and_edge_cases);
   g_test_add_func("/markdown/front-matter/closed", test_front_matter_closed);
   g_test_add_func("/markdown/front-matter/only", test_front_matter_only);
   g_test_add_func("/markdown/front-matter/boundaries", test_front_matter_boundaries);

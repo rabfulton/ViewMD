@@ -38,7 +38,13 @@ void markdown_update_accent_tags(GtkTextBuffer *buffer);
 #define VIEWMD_IMAGE_ANCHOR_DATA "viewmd-image-anchor"
 #define VIEWMD_IMAGE_SRC_DATA "viewmd-image-src"
 #define VIEWMD_IMAGE_ALT_DATA "viewmd-image-alt"
+#define VIEWMD_IMAGE_HREF_DATA "viewmd-image-href"
 #define VIEWMD_IMAGE_WIDGET_DATA "viewmd-image-widget"
+
+/* GObject data keys for image slots embedded inside table widgets. */
+#define VIEWMD_TABLE_IMAGE_SLOT_DATA "viewmd-table-image-slot"
+#define VIEWMD_TABLE_IMAGE_COL_COUNT_DATA "viewmd-table-image-col-count"
+#define VIEWMD_TABLE_IMAGE_CELL_IMAGES_DATA "viewmd-table-image-cell-images"
 
 typedef struct {
   gint row;
