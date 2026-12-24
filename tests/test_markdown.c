@@ -673,6 +673,70 @@ static void test_table_images_mixed_and_edge_cases(void) {
   g_object_unref(buffer);
 }
 
+static void test_themes_catalog_and_tags(void) {
+  gsize count = 0;
+  const MarkydTheme *themes = config_get_themes(&count);
+  g_assert_cmpuint(count, >=, 6);
+
+  const MarkydTheme *indigo = config_lookup_theme("indigo-blaze");
+  g_assert_cmpstr(indigo->id, ==, "indigo-blaze");
+  g_assert_cmpstr(indigo->bg, ==, "#003740");
+  g_assert_cmpstr(indigo->h1_color, ==, "#FE6700");
+  g_assert_cmpstr(indigo->list_bullet_color, ==, "#FE6700");
+
+  const MarkydTheme *forest = config_lookup_theme("forest");
+  g_assert_cmpstr(forest->id, ==, "forest");
+
+  /* Unknown theme IDs fall back safely to dark. */
+  g_assert_cmpstr(config_lookup_theme("nonexistent-theme")->id, ==, "dark");
+
+  /* Every theme's markdown tag colors must parse cleanly as GdkRGBA. */
+  for (gsize i = 0; i < count; i++) {
+    const MarkydTheme *t = &themes[i];
+    GdkRGBA rgba;
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_bg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_block_bg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_block_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->quote_bg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->quote_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->link_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->hrule_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->h1_color));
+    g_assert_true(gdk_rgba_parse(&rgba, t->h2_color));
+    g_assert_true(gdk_rgba_parse(&rgba, t->h3_color));
+    g_assert_true(gdk_rgba_parse(&rgba, t->list_bullet_color));
+  }
+
+  /* Switching themes updates markdown buffer tags dynamically. */
+  GtkTextBuffer *buffer = new_buffer();
+  g_free(config->theme);
+  config->theme = g_strdup("indigo-blaze");
+  config_apply_theme_accents(config, "indigo-blaze");
+  markdown_update_accent_tags(buffer);
+
+  GtkTextTagTable *table = gtk_text_buffer_get_tag_table(buffer);
+  GdkRGBA *h1_fg = NULL;
+  GdkRGBA *code_bg = NULL;
+  GdkRGBA expected_h1, expected_code_bg;
+  g_assert_true(gdk_rgba_parse(&expected_h1, "#FE6700"));
+  g_assert_true(gdk_rgba_parse(&expected_code_bg, indigo->code_bg));
+  g_object_get(gtk_text_tag_table_lookup(table, "h1"), "foreground-rgba", &h1_fg, NULL);
+  g_object_get(gtk_text_tag_table_lookup(table, "code"), "background-rgba", &code_bg, NULL);
+  g_assert_nonnull(h1_fg);
+  g_assert_nonnull(code_bg);
+  g_assert_true(gdk_rgba_equal(h1_fg, &expected_h1));
+  g_assert_true(gdk_rgba_equal(code_bg, &expected_code_bg));
+  gdk_rgba_free(h1_fg);
+  gdk_rgba_free(code_bg);
+
+  /* Restore default dark theme for subsequent tests. */
+  g_free(config->theme);
+  config->theme = g_strdup("dark");
+  config_apply_theme_accents(config, "dark");
+  g_object_unref(buffer);
+}
+
 static void test_footnotes_fence_lengths(void) {
   for (guint length = 3; length <= 10; length++) {
     gchar *fence = g_strnfill(length, '`');
@@ -715,6 +779,7 @@ int main(int argc, char **argv) {
   g_test_add_func("/markdown/images/linked-anchor", test_linked_image_anchor);
   g_test_add_func("/markdown/tables/images-search-index", test_table_images_search_index);
   g_test_add_func("/markdown/tables/images-mixed-edge-cases", test_table_images_mixed_and_edge_cases);
+  g_test_add_func("/markdown/themes/catalog-and-tags", test_themes_catalog_and_tags);
   g_test_add_func("/markdown/front-matter/closed", test_front_matter_closed);
   g_test_add_func("/markdown/front-matter/only", test_front_matter_only);
   g_test_add_func("/markdown/front-matter/boundaries", test_front_matter_boundaries);

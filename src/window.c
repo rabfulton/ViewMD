@@ -16,6 +16,23 @@ typedef struct {
 #define TAG_SEARCH_CURRENT "viewmd_search_current"
 #define AUTO_RELOAD_TOGGLE_DATA "viewmd-auto-reload-toggle"
 #define HIDE_FRONT_MATTER_TOGGLE_DATA "viewmd-hide-front-matter-toggle"
+#define COLOR_TARGET_DATA "viewmd-color-target"
+
+typedef struct {
+  MarkydWindow *window;
+  GtkWidget *h1_color_btn;
+  GtkWidget *h2_color_btn;
+  GtkWidget *h3_color_btn;
+  GtkWidget *bullet_color_btn;
+  gboolean updating_controls;
+  gchar *orig_theme;
+  gchar *orig_font_family;
+  gint orig_font_size;
+  gchar *orig_h1_color;
+  gchar *orig_h2_color;
+  gchar *orig_h3_color;
+  gchar *orig_list_bullet_color;
+} SettingsDialogCtx;
 
 static void on_open_clicked(GtkButton *button, gpointer user_data);
 static void on_refresh_clicked(GtkButton *button, gpointer user_data);
@@ -70,7 +87,8 @@ static void on_theme_changed(GtkComboBoxText *combo, gpointer user_data);
 static gchar *rgba_to_hex(const GdkRGBA *rgba);
 static void init_color_button(GtkColorButton *btn, const gchar *color_str);
 static void on_color_set(GtkColorButton *btn, gpointer user_data);
-static GtkWidget *create_settings_dialog(MarkydApp *app);
+static GtkWidget *create_settings_dialog(MarkydApp *app,
+                                         SettingsDialogCtx *ctx);
 
 static gboolean geometry_debug_enabled(void) {
   const gchar *v = g_getenv("VIEWMD_DEBUG_GEOMETRY");
@@ -664,6 +682,8 @@ MarkydWindow *markyd_window_new(MarkydApp *app) {
   self->app = app;
 
   self->window = gtk_application_window_new(app->gtk_app);
+  gtk_style_context_add_class(gtk_widget_get_style_context(self->window),
+                              "viewmd-main-window");
   g_object_add_weak_pointer(G_OBJECT(self->window), (gpointer *)&self->window);
   g_signal_connect(self->window, "destroy", G_CALLBACK(on_window_destroyed),
                    self);
@@ -816,18 +836,8 @@ MarkydWindow *markyd_window_new(MarkydApp *app) {
 
 void markyd_window_apply_css(MarkydWindow *self) {
   static GtkCssProvider *css = NULL;
+  const MarkydTheme *theme;
   gchar *css_str;
-  const gchar *bg;
-  const gchar *fg;
-  const gchar *sel_bg;
-  const gchar *table_bg;
-  const gchar *table_fg;
-  const gchar *table_header_bg;
-  const gchar *table_border;
-  const gchar *search_match_bg;
-  const gchar *search_match_fg;
-  const gchar *search_current_bg;
-  const gchar *search_current_fg;
 
   if (css) {
     gtk_style_context_remove_provider_for_screen(gdk_screen_get_default(),
@@ -836,37 +846,7 @@ void markyd_window_apply_css(MarkydWindow *self) {
   }
 
   css = gtk_css_provider_new();
-
-  if (g_strcmp0(config->theme, "light") == 0) {
-    bg = "#ffffff";
-    fg = "#111111";
-    sel_bg = "#cfe3ff";
-    search_match_bg = "#fff3b0";
-    search_match_fg = "#111111";
-    search_current_bg = "#ffd166";
-    search_current_fg = "#111111";
-  } else if (g_strcmp0(config->theme, "dark") == 0) {
-    bg = "#1e1e1e";
-    fg = "#e8e8e8";
-    sel_bg = "#264f78";
-    search_match_bg = "#3e3a12";
-    search_match_fg = "#f4f4e8";
-    search_current_bg = "#66551f";
-    search_current_fg = "#f4f4e8";
-  } else {
-    bg = "@theme_base_color";
-    fg = "@theme_text_color";
-    sel_bg = "@theme_selected_bg_color";
-    search_match_bg = "@theme_selected_bg_color";
-    search_match_fg = "@theme_selected_fg_color";
-    search_current_bg = "@theme_selected_bg_color";
-    search_current_fg = "@theme_selected_fg_color";
-  }
-
-  table_bg = bg;
-  table_fg = fg;
-  table_header_bg = table_bg;
-  table_border = sel_bg;
+  theme = config_lookup_theme(config ? config->theme : NULL);
 
   css_str = g_strdup_printf(
       "textview {"
@@ -885,11 +865,11 @@ void markyd_window_apply_css(MarkydWindow *self) {
       "textview text selection {"
       "  background-color: %s;"
       "}"
-      "scrolledwindow {"
+      "window.viewmd-main-window scrolledwindow {"
       "  background-color: %s;"
       "  border: none;"
       "}"
-      "window {"
+      "window.viewmd-main-window {"
       "  background-color: %s;"
       "}"
       ".viewmd-table-cell {"
@@ -904,6 +884,9 @@ void markyd_window_apply_css(MarkydWindow *self) {
       ".viewmd-table-cell label {"
       "  color: %s;"
       "}"
+      ".viewmd-table-cell label:link {"
+      "  color: %s;"
+      "}"
       ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " {"
       "  background-color: %s;"
       "}"
@@ -916,9 +899,12 @@ void markyd_window_apply_css(MarkydWindow *self) {
       ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " label {"
       "  color: %s;"
       "}",
-      config->font_family, config->font_size, bg, fg, fg, bg, fg, fg, sel_bg, bg,
-      bg, table_bg, table_border, table_header_bg, table_fg, search_match_bg,
-      search_match_fg, search_current_bg, search_current_fg);
+      config->font_family, config->font_size, theme->bg, theme->fg, theme->fg,
+      theme->bg, theme->fg, theme->fg, theme->sel_bg, theme->bg, theme->bg,
+      theme->table_bg, theme->table_border, theme->table_header_bg,
+      theme->table_fg, theme->link_fg, theme->search_match_bg,
+      theme->search_match_fg, theme->search_current_bg,
+      theme->search_current_fg);
 
   gtk_css_provider_load_from_data(css, css_str, -1, NULL);
   g_free(css_str);
@@ -927,9 +913,8 @@ void markyd_window_apply_css(MarkydWindow *self) {
       gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-  update_search_tag_styles(self, search_match_bg, search_match_fg,
-                           search_current_bg, search_current_fg);
-
+  update_search_tag_styles(self, theme->search_match_bg, theme->search_match_fg,
+                           theme->search_current_bg, theme->search_current_fg);
 }
 
 void markyd_window_free(MarkydWindow *self) {
@@ -1046,14 +1031,34 @@ static void on_refresh_clicked(GtkButton *button, gpointer user_data) {
   g_free(path);
 }
 
+static void apply_live_appearance(MarkydWindow *self) {
+  if (!self) {
+    return;
+  }
+  markyd_window_apply_css(self);
+  if (self->editor && self->editor->buffer) {
+    markdown_update_accent_tags(self->editor->buffer);
+  }
+}
+
 static void on_settings_clicked(GtkButton *button, gpointer user_data) {
   MarkydWindow *self = (MarkydWindow *)user_data;
+  SettingsDialogCtx ctx = {0};
   GtkWidget *dialog;
   gint response;
 
   (void)button;
 
-  dialog = create_settings_dialog(self->app);
+  ctx.window = self;
+  ctx.orig_theme = g_strdup(config->theme);
+  ctx.orig_font_family = g_strdup(config->font_family);
+  ctx.orig_font_size = config->font_size;
+  ctx.orig_h1_color = g_strdup(config->h1_color);
+  ctx.orig_h2_color = g_strdup(config->h2_color);
+  ctx.orig_h3_color = g_strdup(config->h3_color);
+  ctx.orig_list_bullet_color = g_strdup(config->list_bullet_color);
+
+  dialog = create_settings_dialog(self->app, &ctx);
   response = gtk_dialog_run(GTK_DIALOG(dialog));
 
   if (response == GTK_RESPONSE_APPLY || response == GTK_RESPONSE_OK) {
@@ -1064,12 +1069,32 @@ static void on_settings_clicked(GtkButton *button, gpointer user_data) {
         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle));
     markyd_app_update_file_watch(self->app);
     config_save(config);
-    markyd_window_apply_css(self);
-    markdown_update_accent_tags(self->editor->buffer);
+    apply_live_appearance(self);
     markyd_editor_refresh(self->editor);
+  } else {
+    g_free(config->theme);
+    config->theme = g_strdup(ctx.orig_theme);
+    g_free(config->font_family);
+    config->font_family = g_strdup(ctx.orig_font_family);
+    config->font_size = ctx.orig_font_size;
+    g_free(config->h1_color);
+    config->h1_color = g_strdup(ctx.orig_h1_color);
+    g_free(config->h2_color);
+    config->h2_color = g_strdup(ctx.orig_h2_color);
+    g_free(config->h3_color);
+    config->h3_color = g_strdup(ctx.orig_h3_color);
+    g_free(config->list_bullet_color);
+    config->list_bullet_color = g_strdup(ctx.orig_list_bullet_color);
+    apply_live_appearance(self);
   }
 
   gtk_widget_destroy(dialog);
+  g_free(ctx.orig_theme);
+  g_free(ctx.orig_font_family);
+  g_free(ctx.orig_h1_color);
+  g_free(ctx.orig_h2_color);
+  g_free(ctx.orig_h3_color);
+  g_free(ctx.orig_list_bullet_color);
 }
 
 static gboolean on_text_view_scroll(GtkWidget *widget, GdkEventScroll *event,
@@ -1312,20 +1337,58 @@ static gboolean on_window_state_event(GtkWidget *widget,
 }
 
 static void on_font_size_changed(GtkSpinButton *spin, gpointer user_data) {
-  (void)user_data;
+  SettingsDialogCtx *ctx = (SettingsDialogCtx *)user_data;
+  if (!ctx || ctx->updating_controls) {
+    return;
+  }
   config->font_size = gtk_spin_button_get_value_as_int(spin);
+  apply_live_appearance(ctx->window);
 }
 
 static void on_font_family_changed(GtkComboBoxText *combo, gpointer user_data) {
-  (void)user_data;
+  SettingsDialogCtx *ctx = (SettingsDialogCtx *)user_data;
+  if (!ctx || ctx->updating_controls) {
+    return;
+  }
   g_free(config->font_family);
   config->font_family = gtk_combo_box_text_get_active_text(combo);
+  apply_live_appearance(ctx->window);
 }
 
 static void on_theme_changed(GtkComboBoxText *combo, gpointer user_data) {
-  (void)user_data;
+  SettingsDialogCtx *ctx = (SettingsDialogCtx *)user_data;
+  const gchar *theme_id;
+
+  if (!ctx || ctx->updating_controls) {
+    return;
+  }
+
+  theme_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(combo));
+  if (!theme_id || theme_id[0] == '\0') {
+    return;
+  }
+
   g_free(config->theme);
-  config->theme = gtk_combo_box_text_get_active_text(combo);
+  config->theme = g_strdup(theme_id);
+  config_apply_theme_accents(config, theme_id);
+
+  ctx->updating_controls = TRUE;
+  if (ctx->h1_color_btn) {
+    init_color_button(GTK_COLOR_BUTTON(ctx->h1_color_btn), config->h1_color);
+  }
+  if (ctx->h2_color_btn) {
+    init_color_button(GTK_COLOR_BUTTON(ctx->h2_color_btn), config->h2_color);
+  }
+  if (ctx->h3_color_btn) {
+    init_color_button(GTK_COLOR_BUTTON(ctx->h3_color_btn), config->h3_color);
+  }
+  if (ctx->bullet_color_btn) {
+    init_color_button(GTK_COLOR_BUTTON(ctx->bullet_color_btn),
+                      config->list_bullet_color);
+  }
+  ctx->updating_controls = FALSE;
+
+  apply_live_appearance(ctx->window);
 }
 
 static gchar *rgba_to_hex(const GdkRGBA *rgba) {
@@ -1343,15 +1406,27 @@ static void init_color_button(GtkColorButton *btn, const gchar *color_str) {
 }
 
 static void on_color_set(GtkColorButton *btn, gpointer user_data) {
-  gchar **target = (gchar **)user_data;
+  SettingsDialogCtx *ctx = (SettingsDialogCtx *)user_data;
+  gchar **target;
   GdkRGBA rgba;
+
+  if (!ctx || ctx->updating_controls) {
+    return;
+  }
+
+  target = (gchar **)g_object_get_data(G_OBJECT(btn), COLOR_TARGET_DATA);
+  if (!target) {
+    return;
+  }
 
   gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(btn), &rgba);
   g_free(*target);
   *target = rgba_to_hex(&rgba);
+  apply_live_appearance(ctx->window);
 }
 
-static GtkWidget *create_settings_dialog(MarkydApp *app) {
+static GtkWidget *create_settings_dialog(MarkydApp *app,
+                                         SettingsDialogCtx *ctx) {
   GtkWidget *dialog;
   GtkWidget *content;
   GtkWidget *grid;
@@ -1388,18 +1463,18 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
 
   theme_combo = gtk_combo_box_text_new();
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(theme_combo), "dark");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(theme_combo), "light");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(theme_combo), "system");
+  {
+    gsize theme_count = 0;
+    const MarkydTheme *themes = config_get_themes(&theme_count);
+    const MarkydTheme *active = config_lookup_theme(config->theme);
+    for (gsize i = 0; i < theme_count; i++) {
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(theme_combo), themes[i].id,
+                                themes[i].label);
+    }
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(theme_combo), active->id);
+  }
 
-  if (g_strcmp0(config->theme, "light") == 0)
-    gtk_combo_box_set_active(GTK_COMBO_BOX(theme_combo), 1);
-  else if (g_strcmp0(config->theme, "system") == 0)
-    gtk_combo_box_set_active(GTK_COMBO_BOX(theme_combo), 2);
-  else
-    gtk_combo_box_set_active(GTK_COMBO_BOX(theme_combo), 0);
-
-  g_signal_connect(theme_combo, "changed", G_CALLBACK(on_theme_changed), NULL);
+  g_signal_connect(theme_combo, "changed", G_CALLBACK(on_theme_changed), ctx);
   gtk_widget_set_hexpand(theme_combo, TRUE);
   gtk_grid_attach(GTK_GRID(grid), theme_combo, 1, row++, 1, 1);
 
@@ -1435,7 +1510,7 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   }
 
   g_signal_connect(font_family_combo, "changed",
-                   G_CALLBACK(on_font_family_changed), NULL);
+                   G_CALLBACK(on_font_family_changed), ctx);
   gtk_widget_set_hexpand(font_family_combo, TRUE);
   gtk_grid_attach(GTK_GRID(grid), font_family_combo, 1, row++, 1, 1);
 
@@ -1446,7 +1521,7 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   font_size_spin = gtk_spin_button_new_with_range(8, 48, 1);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(font_size_spin), config->font_size);
   g_signal_connect(font_size_spin, "value-changed",
-                   G_CALLBACK(on_font_size_changed), NULL);
+                   G_CALLBACK(on_font_size_changed), ctx);
   gtk_grid_attach(GTK_GRID(grid), font_size_spin, 1, row++, 1, 1);
 
   auto_reload_toggle = gtk_check_button_new_with_label(
@@ -1475,9 +1550,11 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   h1_color_btn = gtk_color_button_new();
   init_color_button(GTK_COLOR_BUTTON(h1_color_btn), config->h1_color);
   gtk_widget_set_halign(h1_color_btn, GTK_ALIGN_START);
-  g_signal_connect(h1_color_btn, "color-set", G_CALLBACK(on_color_set),
-                   &config->h1_color);
+  g_object_set_data(G_OBJECT(h1_color_btn), COLOR_TARGET_DATA,
+                    &config->h1_color);
+  g_signal_connect(h1_color_btn, "color-set", G_CALLBACK(on_color_set), ctx);
   gtk_grid_attach(GTK_GRID(grid), h1_color_btn, 1, row++, 1, 1);
+  ctx->h1_color_btn = h1_color_btn;
 
   label = gtk_label_new("Heading 2:");
   gtk_widget_set_halign(label, GTK_ALIGN_END);
@@ -1485,9 +1562,11 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   h2_color_btn = gtk_color_button_new();
   init_color_button(GTK_COLOR_BUTTON(h2_color_btn), config->h2_color);
   gtk_widget_set_halign(h2_color_btn, GTK_ALIGN_START);
-  g_signal_connect(h2_color_btn, "color-set", G_CALLBACK(on_color_set),
-                   &config->h2_color);
+  g_object_set_data(G_OBJECT(h2_color_btn), COLOR_TARGET_DATA,
+                    &config->h2_color);
+  g_signal_connect(h2_color_btn, "color-set", G_CALLBACK(on_color_set), ctx);
   gtk_grid_attach(GTK_GRID(grid), h2_color_btn, 1, row++, 1, 1);
+  ctx->h2_color_btn = h2_color_btn;
 
   label = gtk_label_new("Heading 3:");
   gtk_widget_set_halign(label, GTK_ALIGN_END);
@@ -1495,9 +1574,11 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   h3_color_btn = gtk_color_button_new();
   init_color_button(GTK_COLOR_BUTTON(h3_color_btn), config->h3_color);
   gtk_widget_set_halign(h3_color_btn, GTK_ALIGN_START);
-  g_signal_connect(h3_color_btn, "color-set", G_CALLBACK(on_color_set),
-                   &config->h3_color);
+  g_object_set_data(G_OBJECT(h3_color_btn), COLOR_TARGET_DATA,
+                    &config->h3_color);
+  g_signal_connect(h3_color_btn, "color-set", G_CALLBACK(on_color_set), ctx);
   gtk_grid_attach(GTK_GRID(grid), h3_color_btn, 1, row++, 1, 1);
+  ctx->h3_color_btn = h3_color_btn;
 
   label = gtk_label_new("List bullet:");
   gtk_widget_set_halign(label, GTK_ALIGN_END);
@@ -1506,9 +1587,12 @@ static GtkWidget *create_settings_dialog(MarkydApp *app) {
   init_color_button(GTK_COLOR_BUTTON(bullet_color_btn),
                     config->list_bullet_color);
   gtk_widget_set_halign(bullet_color_btn, GTK_ALIGN_START);
+  g_object_set_data(G_OBJECT(bullet_color_btn), COLOR_TARGET_DATA,
+                    &config->list_bullet_color);
   g_signal_connect(bullet_color_btn, "color-set", G_CALLBACK(on_color_set),
-                   &config->list_bullet_color);
+                   ctx);
   gtk_grid_attach(GTK_GRID(grid), bullet_color_btn, 1, row++, 1, 1);
+  ctx->bullet_color_btn = bullet_color_btn;
 
   gtk_widget_show_all(dialog);
 

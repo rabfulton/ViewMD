@@ -593,6 +593,92 @@ static void test_table_image_links_and_search(Fixture *fixture,
   g_free(thumb);
 }
 
+static GtkWidget *find_theme_combo(GtkWidget *widget) {
+  if (GTK_IS_COMBO_BOX_TEXT(widget) &&
+      gtk_combo_box_get_active_id(GTK_COMBO_BOX(widget)) != NULL) {
+    return widget;
+  }
+  if (!GTK_IS_CONTAINER(widget)) {
+    return NULL;
+  }
+  GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
+  GtkWidget *found = NULL;
+  for (GList *item = children; item && !found; item = item->next) {
+    found = find_theme_combo(item->data);
+  }
+  g_list_free(children);
+  return found;
+}
+
+typedef struct {
+  MarkydEditor *editor;
+  const gchar *theme_id;
+  gint response;
+  gboolean applied_live_before_response;
+} ThemeDialogAction;
+
+static gboolean respond_to_theme_settings(gpointer data) {
+  ThemeDialogAction *action = data;
+  GList *windows = gtk_window_list_toplevels();
+  gboolean found = FALSE;
+  for (GList *item = windows; item; item = item->next) {
+    if (GTK_IS_DIALOG(item->data) &&
+        g_strcmp0(gtk_window_get_title(item->data), "ViewMD Settings") == 0) {
+      GtkWidget *combo = find_theme_combo(item->data);
+      g_assert_nonnull(combo);
+      g_assert_true(gtk_combo_box_set_active_id(GTK_COMBO_BOX(combo), action->theme_id));
+      const MarkydTheme *theme = config_lookup_theme(action->theme_id);
+      GdkRGBA *h1_fg = NULL;
+      GdkRGBA expected;
+      g_assert_true(gdk_rgba_parse(&expected, theme->h1_color));
+      GtkTextTag *h1 = gtk_text_tag_table_lookup(
+          gtk_text_buffer_get_tag_table(action->editor->buffer), "h1");
+      g_object_get(h1, "foreground-rgba", &h1_fg, NULL);
+      action->applied_live_before_response =
+          (g_strcmp0(config->theme, action->theme_id) == 0 &&
+           h1_fg != NULL && gdk_rgba_equal(h1_fg, &expected));
+      if (h1_fg) {
+        gdk_rgba_free(h1_fg);
+      }
+      gtk_dialog_response(GTK_DIALOG(item->data), action->response);
+      found = TRUE;
+      break;
+    }
+  }
+  g_list_free(windows);
+  g_assert_true(found);
+  return G_SOURCE_REMOVE;
+}
+
+static void test_theme_live_preview_apply_and_cancel(Fixture *fixture,
+                                                     gconstpointer unused) {
+  (void)unused;
+  MarkydEditor *editor = fixture->application->editor;
+  g_assert_cmpstr(config->theme, ==, "dark");
+
+  /* Selecting Indigo Blaze applies live immediately, and Cancel reverts it. */
+  ThemeDialogAction cancel_action = {editor, "indigo-blaze", GTK_RESPONSE_CANCEL, FALSE};
+  g_timeout_add(50, respond_to_theme_settings, &cancel_action);
+  g_signal_emit_by_name(fixture->application->window->btn_settings, "clicked");
+  g_assert_true(cancel_action.applied_live_before_response);
+  g_assert_cmpstr(config->theme, ==, "dark");
+  g_assert_cmpstr(config->h1_color, ==, config_lookup_theme("dark")->h1_color);
+
+  /* Selecting Deep Forest applies live immediately, and Apply saves it. */
+  ThemeDialogAction apply_action = {editor, "forest", GTK_RESPONSE_APPLY, FALSE};
+  g_timeout_add(50, respond_to_theme_settings, &apply_action);
+  g_signal_emit_by_name(fixture->application->window->btn_settings, "clicked");
+  g_assert_true(apply_action.applied_live_before_response);
+  g_assert_cmpstr(config->theme, ==, "forest");
+  g_assert_cmpstr(config->h1_color, ==, config_lookup_theme("forest")->h1_color);
+
+  MarkydConfig *saved = config_new();
+  g_assert_true(config_load(saved));
+  g_assert_cmpstr(saved->theme, ==, "forest");
+  g_assert_cmpstr(saved->h1_color, ==, config_lookup_theme("forest")->h1_color);
+  config_free(saved);
+}
+
 static void test_pending_restore_cleanup(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   MarkydEditor *editor = fixture->application->editor;
@@ -626,6 +712,7 @@ int main(int argc, char **argv) {
   ADD_TEST("footnote-superscript-zoom", test_footnote_superscript_zoom);
   ADD_TEST("table-images-render-and-scale", test_table_images_render_and_scale);
   ADD_TEST("table-image-links-and-search", test_table_image_links_and_search);
+  ADD_TEST("theme-live-preview", test_theme_live_preview_apply_and_cancel);
   ADD_TEST("pending-restore-cleanup", test_pending_restore_cleanup);
   gint result = g_test_run();
   g_object_unref(test_application);
