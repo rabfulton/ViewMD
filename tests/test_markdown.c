@@ -133,7 +133,7 @@ static void test_ordered_tasks(void) {
 static void test_task_hanging_indent(void) {
   GtkTextBuffer *buffer = new_buffer();
   markdown_apply_tags(buffer, "- [ ] Task\n  continuation\n");
-  assert_text(buffer, "☐ Task\ncontinuation\n");
+  assert_text(buffer, "☐ Task continuation\n");
   GtkTextIter at;
   gtk_text_buffer_get_start_iter(buffer, &at);
   GSList *tags = gtk_text_iter_get_tags(&at);
@@ -149,6 +149,55 @@ static void test_task_hanging_indent(void) {
   }
   g_assert_true(found_indent);
   g_slist_free(tags);
+  g_object_unref(buffer);
+}
+
+static void test_soft_and_hard_line_breaks(void) {
+  GtkTextBuffer *buffer = new_buffer();
+
+  /* Issue #11: soft line breaks join wrapped paragraph lines with a space. */
+  markdown_apply_tags(buffer,
+      "This is one paragraph\n"
+      "written across\n"
+      "three source lines.");
+  assert_text(buffer, "This is one paragraph written across three source lines.");
+
+  /* Single trailing / leading spaces around soft breaks do not double up. */
+  markdown_apply_tags(buffer, "Line one \n   Line two");
+  assert_text(buffer, "Line one Line two");
+
+  /* Explicit hard breaks (two trailing spaces or backslash) insert newlines. */
+  markdown_apply_tags(buffer, "Line one  \nLine two\\\nLine three");
+  assert_text(buffer, "Line one\nLine two\nLine three");
+
+  /* Blank lines still separate paragraphs. */
+  markdown_apply_tags(buffer, "Para one\nwrapped.\n\nPara two\nwrapped.");
+  assert_text(buffer, "Para one wrapped.\n\nPara two wrapped.");
+
+  /* Blockquotes reflow within a paragraph while keeping paragraph breaks. */
+  markdown_apply_tags(buffer, "> Quoted line\n> continues here.\n>\n> Second quote.");
+  assert_text(buffer, "Quoted line continues here.\n\nSecond quote.");
+
+  /* Fenced and indented code blocks preserve literal newlines untouched. */
+  markdown_apply_tags(buffer, "```\nline 1\nline 2\n```\n");
+  assert_text(buffer, "line 1\nline 2\n");
+  markdown_apply_tags(buffer, "    indented 1\n    indented 2\n");
+  assert_text(buffer, "indented 1\nindented 2\n");
+
+  /* Multi-line Setext headings join with a space and generate the right slug. */
+  markdown_apply_tags(buffer, "Wrapped\nHeading\n=======\n");
+  assert_text(buffer, "Wrapped Heading\n");
+  g_assert_nonnull(gtk_text_buffer_get_mark(buffer, "viewmd-anchor-wrapped-heading"));
+
+  /* Multi-line image alt text joins with a space. */
+  markdown_apply_tags(buffer, "![Alt line 1\nline 2](img.png)");
+  GtkTextIter at;
+  gtk_text_buffer_get_start_iter(buffer, &at);
+  GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&at);
+  g_assert_nonnull(anchor);
+  g_assert_cmpstr(g_object_get_data(G_OBJECT(anchor), VIEWMD_IMAGE_ALT_DATA),
+                  ==, "Alt line 1 line 2");
+
   g_object_unref(buffer);
 }
 
@@ -485,7 +534,7 @@ static void test_footnotes_multiline(void) {
       "    - A list\n    - Another item\n\nAfter.\n");
   gchar *text = buffer_text(buffer);
   g_assert_nonnull(strstr(text, "Read[1]."));
-  g_assert_nonnull(strstr(text, "First paragraph.\nContinued."));
+  g_assert_nonnull(strstr(text, "First paragraph. Continued."));
   g_assert_nonnull(strstr(text, "Second paragraph."));
   g_assert_nonnull(strstr(text, "[^literal]: code"));
   g_assert_nonnull(strstr(text, "• A list"));
@@ -534,7 +583,7 @@ static void test_footnotes_boundaries(void) {
       "[^a]: First.\r\n[^a-b_c]: Second.\r\n\tTab continuation.\r\n");
   gchar *text = buffer_text(buffer);
   g_assert_true(g_str_has_prefix(text, "A[1] and B[2]."));
-  g_assert_nonnull(strstr(text, "Second.\nTab continuation."));
+  g_assert_nonnull(strstr(text, "Second. Tab continuation."));
   g_free(text);
   markdown_apply_tags(buffer, "A[^é].\n\n[^é]: Unicode label.");
   text = buffer_text(buffer);
@@ -622,8 +671,12 @@ static void test_inline_images_flow(void) {
   markdown_apply_tags(buffer, "![A](a.png)\n\n![B](b.png)");
   assert_slice(buffer, "\xEF\xBF\xBC\n\n\xEF\xBF\xBC");
 
-  /* Image followed by soft break + text keeps caption on next line. */
-  markdown_apply_tags(buffer, "![Photo](photo.png)\nCaption below");
+  /* Image followed by soft break + text flows inline; hard break moves caption to next line. */
+  markdown_apply_tags(buffer, "![Photo](photo.png)\nCaption inline");
+  assert_slice(buffer, "\xEF\xBF\xBC Caption inline");
+  markdown_apply_tags(buffer, "![Photo](photo.png)  \nCaption below");
+  assert_slice(buffer, "\xEF\xBF\xBC\nCaption below");
+  markdown_apply_tags(buffer, "![Photo](photo.png)\\\nCaption below");
   assert_slice(buffer, "\xEF\xBF\xBC\nCaption below");
 
   /* Standalone image followed by a heading still gets paragraph separation. */
@@ -989,6 +1042,7 @@ int main(int argc, char **argv) {
   g_test_add_func("/markdown/tasks/nested", test_nested_tasks);
   g_test_add_func("/markdown/tasks/ordered", test_ordered_tasks);
   g_test_add_func("/markdown/tasks/hanging-indent", test_task_hanging_indent);
+  g_test_add_func("/markdown/breaks/soft-and-hard", test_soft_and_hard_line_breaks);
   g_test_add_func("/markdown/entities/names", test_entity_names);
   g_test_add_func("/markdown/entities/numbers", test_entity_numbers);
   g_test_add_func("/markdown/entities/literals", test_entity_literals);
