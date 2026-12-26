@@ -25,6 +25,10 @@ typedef struct _MarkydTheme {
   const gchar *code_fg;
   const gchar *code_block_bg;
   const gchar *code_block_fg;
+  const gchar *code_kw_a;
+  const gchar *code_kw_b;
+  const gchar *code_kw_c;
+  const gchar *code_literal;
   const gchar *quote_bg;
   const gchar *quote_fg;
   const gchar *link_fg;
@@ -74,6 +78,9 @@ void config_free(MarkydConfig *cfg);
 /* Theme catalog */
 const MarkydTheme *config_get_themes(gsize *out_count);
 const MarkydTheme *config_lookup_theme(const gchar *id);
+gboolean config_is_system_theme(const gchar *id);
+const MarkydTheme *config_resolve_theme(const gchar *id,
+                                        gboolean system_is_dark);
 void config_apply_theme_accents(MarkydConfig *cfg, const gchar *theme_id);
 
 /* Load/Save */

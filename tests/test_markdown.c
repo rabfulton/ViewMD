@@ -1,7 +1,9 @@
 #include "config.h"
+#include "code_highlight.h"
 #include "markdown.h"
 #include "footnotes.h"
 #include "md4c/md4c.h"
+#include <math.h>
 #include <string.h>
 
 static GtkTextBuffer *new_buffer(void) {
@@ -734,6 +736,41 @@ static void test_table_images_mixed_and_edge_cases(void) {
   g_object_unref(buffer);
 }
 
+static double srgb_channel_linear(double c) {
+  return (c <= 0.03928) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+static double wcag_contrast_ratio(const gchar *fg_hex, const gchar *bg_hex) {
+  GdkRGBA fg, bg;
+  g_assert_true(gdk_rgba_parse(&fg, fg_hex));
+  g_assert_true(gdk_rgba_parse(&bg, bg_hex));
+  double l1 = 0.2126 * srgb_channel_linear(fg.red) +
+              0.7152 * srgb_channel_linear(fg.green) +
+              0.0722 * srgb_channel_linear(fg.blue);
+  double l2 = 0.2126 * srgb_channel_linear(bg.red) +
+              0.7152 * srgb_channel_linear(bg.green) +
+              0.0722 * srgb_channel_linear(bg.blue);
+  if (l1 < l2) {
+    double tmp = l1;
+    l1 = l2;
+    l2 = tmp;
+  }
+  return (l1 + 0.05) / (l2 + 0.05);
+}
+
+static void assert_tag_rgba(GtkTextTagTable *table, const gchar *tag_name,
+                            const gchar *prop, const gchar *expected_hex) {
+  GtkTextTag *tag = gtk_text_tag_table_lookup(table, tag_name);
+  GdkRGBA *actual = NULL;
+  GdkRGBA expected;
+  g_assert_nonnull(tag);
+  g_assert_true(gdk_rgba_parse(&expected, expected_hex));
+  g_object_get(tag, prop, &actual, NULL);
+  g_assert_nonnull(actual);
+  g_assert_true(gdk_rgba_equal(actual, &expected));
+  gdk_rgba_free(actual);
+}
+
 static void test_themes_catalog_and_tags(void) {
   gsize count = 0;
   const MarkydTheme *themes = config_get_themes(&count);
@@ -751,7 +788,13 @@ static void test_themes_catalog_and_tags(void) {
   /* Unknown theme IDs fall back safely to dark. */
   g_assert_cmpstr(config_lookup_theme("nonexistent-theme")->id, ==, "dark");
 
-  /* Every theme's markdown tag colors must parse cleanly as GdkRGBA. */
+  /* System theme resolves dynamically to dark or light palette. */
+  g_assert_true(config_is_system_theme("system"));
+  g_assert_false(config_is_system_theme("dark"));
+  g_assert_cmpstr(config_resolve_theme("system", TRUE)->id, ==, "dark");
+  g_assert_cmpstr(config_resolve_theme("system", FALSE)->id, ==, "light");
+
+  /* Every theme's markdown and syntax colors must parse cleanly and meet WCAG AA. */
   for (gsize i = 0; i < count; i++) {
     const MarkydTheme *t = &themes[i];
     GdkRGBA rgba;
@@ -759,6 +802,10 @@ static void test_themes_catalog_and_tags(void) {
     g_assert_true(gdk_rgba_parse(&rgba, t->code_fg));
     g_assert_true(gdk_rgba_parse(&rgba, t->code_block_bg));
     g_assert_true(gdk_rgba_parse(&rgba, t->code_block_fg));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_kw_a));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_kw_b));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_kw_c));
+    g_assert_true(gdk_rgba_parse(&rgba, t->code_literal));
     g_assert_true(gdk_rgba_parse(&rgba, t->quote_bg));
     g_assert_true(gdk_rgba_parse(&rgba, t->quote_fg));
     g_assert_true(gdk_rgba_parse(&rgba, t->link_fg));
@@ -767,29 +814,140 @@ static void test_themes_catalog_and_tags(void) {
     g_assert_true(gdk_rgba_parse(&rgba, t->h2_color));
     g_assert_true(gdk_rgba_parse(&rgba, t->h3_color));
     g_assert_true(gdk_rgba_parse(&rgba, t->list_bullet_color));
+
+    g_assert_cmpfloat(wcag_contrast_ratio(t->code_block_fg, t->code_block_bg), >=, 4.5);
+    g_assert_cmpfloat(wcag_contrast_ratio(t->code_kw_a, t->code_block_bg), >=, 4.5);
+    g_assert_cmpfloat(wcag_contrast_ratio(t->code_kw_b, t->code_block_bg), >=, 4.5);
+    g_assert_cmpfloat(wcag_contrast_ratio(t->code_kw_c, t->code_block_bg), >=, 4.5);
+    g_assert_cmpfloat(wcag_contrast_ratio(t->code_literal, t->code_block_bg), >=, 4.5);
+    g_assert_cmpfloat(wcag_contrast_ratio(t->quote_fg, t->quote_bg), >=, 4.5);
   }
 
   /* Switching themes updates markdown buffer tags dynamically. */
   GtkTextBuffer *buffer = new_buffer();
+  GtkTextTagTable *table = gtk_text_buffer_get_tag_table(buffer);
+
+  /* Unused legacy text-table tags should not exist (tables use GTK grid widgets). */
+  g_assert_null(gtk_text_tag_table_lookup(table, "table"));
+  g_assert_null(gtk_text_tag_table_lookup(table, "table_header"));
+  g_assert_null(gtk_text_tag_table_lookup(table, "table_separator"));
+
   g_free(config->theme);
   config->theme = g_strdup("indigo-blaze");
   config_apply_theme_accents(config, "indigo-blaze");
   markdown_update_accent_tags(buffer);
 
+  assert_tag_rgba(table, "h1", "foreground-rgba", "#FE6700");
+  assert_tag_rgba(table, "code", "background-rgba", indigo->code_bg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", indigo->code_kw_a);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_LITERAL, "foreground-rgba", indigo->code_literal);
+
+  /* Restore default dark theme for subsequent tests. */
+  g_free(config->theme);
+  config->theme = g_strdup("dark");
+  config_apply_theme_accents(config, "dark");
+  g_object_unref(buffer);
+}
+
+static void test_theme_light_dark_light_and_syntax_highlight(void) {
+  const MarkydTheme *light = config_lookup_theme("light");
+  const MarkydTheme *dark = config_lookup_theme("dark");
+  GtkTextBuffer *buffer = new_buffer();
   GtkTextTagTable *table = gtk_text_buffer_get_tag_table(buffer);
-  GdkRGBA *h1_fg = NULL;
-  GdkRGBA *code_bg = NULL;
-  GdkRGBA expected_h1, expected_code_bg;
-  g_assert_true(gdk_rgba_parse(&expected_h1, "#FE6700"));
-  g_assert_true(gdk_rgba_parse(&expected_code_bg, indigo->code_bg));
-  g_object_get(gtk_text_tag_table_lookup(table, "h1"), "foreground-rgba", &h1_fg, NULL);
-  g_object_get(gtk_text_tag_table_lookup(table, "code"), "background-rgba", &code_bg, NULL);
-  g_assert_nonnull(h1_fg);
-  g_assert_nonnull(code_bg);
-  g_assert_true(gdk_rgba_equal(h1_fg, &expected_h1));
-  g_assert_true(gdk_rgba_equal(code_bg, &expected_code_bg));
-  gdk_rgba_free(h1_fg);
-  gdk_rgba_free(code_bg);
+
+  markdown_apply_tags(buffer,
+                      "# Heading\n\n"
+                      "Inline `code` and [link](https://example.com).\n\n"
+                      "> Quoted text\n\n"
+                      "```c\n"
+                      "static int count = 42;\n"
+                      "if (count > 0) return \"ok\";\n"
+                      "```\n");
+
+  /* Verify fenced code block actually received all 4 syntax-highlight tags. */
+  gchar *text = buffer_text(buffer);
+  const gchar *kw_if = strstr(text, "if");
+  const gchar *kw_static = strstr(text, "static");
+  const gchar *kw_int = strstr(text, "int");
+  const gchar *lit_str = strstr(text, "\"ok\"");
+  g_assert_nonnull(kw_if);
+  g_assert_nonnull(kw_static);
+  g_assert_nonnull(kw_int);
+  g_assert_nonnull(lit_str);
+  GtkTextIter at;
+  gtk_text_buffer_get_iter_at_offset(buffer, &at, g_utf8_pointer_to_offset(text, kw_if));
+  g_assert_true(gtk_text_iter_has_tag(&at, gtk_text_tag_table_lookup(table, "code_block")));
+  g_assert_true(gtk_text_iter_has_tag(&at, gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_A)));
+  gtk_text_buffer_get_iter_at_offset(buffer, &at, g_utf8_pointer_to_offset(text, kw_static));
+  g_assert_true(gtk_text_iter_has_tag(&at, gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_B)));
+  gtk_text_buffer_get_iter_at_offset(buffer, &at, g_utf8_pointer_to_offset(text, kw_int));
+  g_assert_true(gtk_text_iter_has_tag(&at, gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_C)));
+  gtk_text_buffer_get_iter_at_offset(buffer, &at, g_utf8_pointer_to_offset(text, lit_str));
+  g_assert_true(gtk_text_iter_has_tag(&at, gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_LITERAL)));
+  g_free(text);
+
+  /* Light mode even with legacy dark heading accents still gets light syntax palette. */
+  g_free(config->theme);
+  config->theme = g_strdup("light");
+  config_apply_theme_accents(config, "dark");
+  markdown_update_theme_tags(buffer, FALSE);
+
+  assert_tag_rgba(table, "code", "background-rgba", light->code_bg);
+  assert_tag_rgba(table, "code", "foreground-rgba", light->code_fg);
+  assert_tag_rgba(table, "code_block", "paragraph-background-rgba", light->code_block_bg);
+  assert_tag_rgba(table, "code_block", "foreground-rgba", light->code_block_fg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", light->code_kw_a);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_B, "foreground-rgba", light->code_kw_b);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_C, "foreground-rgba", light->code_kw_c);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_LITERAL, "foreground-rgba", light->code_literal);
+  assert_tag_rgba(table, "quote", "paragraph-background-rgba", light->quote_bg);
+  assert_tag_rgba(table, "quote", "foreground-rgba", light->quote_fg);
+  assert_tag_rgba(table, "link", "foreground-rgba", light->link_fg);
+  assert_tag_rgba(table, "footnote_link", "foreground-rgba", light->link_fg);
+  assert_tag_rgba(table, "hrule", "foreground-rgba", light->hrule_fg);
+
+  /* Transition light -> dark. */
+  g_free(config->theme);
+  config->theme = g_strdup("dark");
+  markdown_update_theme_tags(buffer, TRUE);
+  assert_tag_rgba(table, "code", "background-rgba", dark->code_bg);
+  assert_tag_rgba(table, "code_block", "paragraph-background-rgba", dark->code_block_bg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", dark->code_kw_a);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_LITERAL, "foreground-rgba", dark->code_literal);
+  assert_tag_rgba(table, "quote", "foreground-rgba", dark->quote_fg);
+  assert_tag_rgba(table, "link", "foreground-rgba", dark->link_fg);
+
+  /* Transition dark -> light. */
+  g_free(config->theme);
+  config->theme = g_strdup("light");
+  markdown_update_theme_tags(buffer, FALSE);
+  assert_tag_rgba(table, "code", "background-rgba", light->code_bg);
+  assert_tag_rgba(table, "code_block", "paragraph-background-rgba", light->code_block_bg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", light->code_kw_a);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_LITERAL, "foreground-rgba", light->code_literal);
+
+  /* System theme follows polarity for tags and uncustomized accents while preserving custom ones. */
+  g_free(config->theme);
+  config->theme = g_strdup("system");
+  config_apply_theme_accents(config, "dark");
+  g_free(config->h2_color);
+  config->h2_color = g_strdup("#AA1155");
+
+  markdown_update_theme_tags(buffer, FALSE);
+  assert_tag_rgba(table, "code_block", "paragraph-background-rgba", light->code_block_bg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", light->code_kw_a);
+  assert_tag_rgba(table, "h1", "foreground-rgba", light->h1_color);
+  assert_tag_rgba(table, "h2", "foreground-rgba", "#AA1155");
+  assert_tag_rgba(table, "h3", "foreground-rgba", light->h3_color);
+  assert_tag_rgba(table, "list_bullet", "foreground-rgba", light->list_bullet_color);
+
+  markdown_update_theme_tags(buffer, TRUE);
+  assert_tag_rgba(table, "code_block", "paragraph-background-rgba", dark->code_block_bg);
+  assert_tag_rgba(table, MARKYD_TAG_CODE_KW_A, "foreground-rgba", dark->code_kw_a);
+  assert_tag_rgba(table, "h1", "foreground-rgba", dark->h1_color);
+  assert_tag_rgba(table, "h2", "foreground-rgba", "#AA1155");
+  assert_tag_rgba(table, "h3", "foreground-rgba", dark->h3_color);
+  assert_tag_rgba(table, "list_bullet", "foreground-rgba", dark->list_bullet_color);
 
   /* Restore default dark theme for subsequent tests. */
   g_free(config->theme);
@@ -842,6 +1000,8 @@ int main(int argc, char **argv) {
   g_test_add_func("/markdown/tables/images-search-index", test_table_images_search_index);
   g_test_add_func("/markdown/tables/images-mixed-edge-cases", test_table_images_mixed_and_edge_cases);
   g_test_add_func("/markdown/themes/catalog-and-tags", test_themes_catalog_and_tags);
+  g_test_add_func("/markdown/themes/light-dark-light-and-syntax",
+                  test_theme_light_dark_light_and_syntax_highlight);
   g_test_add_func("/markdown/front-matter/closed", test_front_matter_closed);
   g_test_add_func("/markdown/front-matter/only", test_front_matter_only);
   g_test_add_func("/markdown/front-matter/boundaries", test_front_matter_boundaries);

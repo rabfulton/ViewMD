@@ -75,6 +75,8 @@ static void on_drag_data_received(GtkWidget *widget, GdkDragContext *context,
                                   guint info, guint time, gpointer user_data);
 static gboolean on_text_view_scroll(GtkWidget *widget, GdkEventScroll *event,
                                     gpointer user_data);
+static void on_window_text_view_style_updated(GtkWidget *widget,
+                                              gpointer user_data);
 static gboolean on_configure_event(GtkWidget *widget, GdkEventConfigure *event,
                                    gpointer user_data);
 static gboolean on_window_state_event(GtkWidget *widget,
@@ -811,6 +813,8 @@ MarkydWindow *markyd_window_new(MarkydApp *app) {
                     markyd_editor_get_widget(self->editor));
   g_signal_connect(self->editor->text_view, "scroll-event",
                    G_CALLBACK(on_text_view_scroll), self);
+  g_signal_connect(self->editor->text_view, "style-updated",
+                   G_CALLBACK(on_window_text_view_style_updated), self);
 
   /* The text view registers its own drop target (text/plain), stealing file
      drops in the document area from the window; let the window handle them.
@@ -835,92 +839,297 @@ MarkydWindow *markyd_window_new(MarkydApp *app) {
   return self;
 }
 
-void markyd_window_apply_css(MarkydWindow *self) {
-  static GtkCssProvider *css = NULL;
-  const MarkydTheme *theme;
-  gchar *css_str;
+static gdouble rgba_luminance(const GdkRGBA *rgba) {
+  return 0.2126 * rgba->red + 0.7152 * rgba->green + 0.0722 * rgba->blue;
+}
 
-  if (css) {
-    gtk_style_context_remove_provider_for_screen(gdk_screen_get_default(),
-                                                 GTK_STYLE_PROVIDER(css));
-    g_object_unref(css);
+static gboolean style_context_get_opaque_bg(GtkStyleContext *ctx,
+                                            GdkRGBA *out) {
+  GdkRGBA *bg = NULL;
+  gboolean ok = FALSE;
+
+  if (!ctx || !out) {
+    return FALSE;
   }
 
-  css = gtk_css_provider_new();
-  theme = config_lookup_theme(config ? config->theme : NULL);
+  gtk_style_context_get(ctx, GTK_STATE_FLAG_NORMAL,
+                        GTK_STYLE_PROPERTY_BACKGROUND_COLOR, &bg, NULL);
+  if (bg) {
+    if (bg->alpha > 0.01) {
+      *out = *bg;
+      ok = TRUE;
+    }
+    gdk_rgba_free(bg);
+  }
+  return ok;
+}
 
-  css_str = g_strdup_printf(
-      "textview {"
-      "  font-family: '%s', 'Inter', 'Noto Sans', sans-serif;"
-      "  font-size: %dpt;"
-      "  padding: 0px;"
-      "  background-color: %s;"
-      "  color: %s;"
-      "  caret-color: %s;"
-      "}"
-      "textview text {"
-      "  background-color: %s;"
-      "  color: %s;"
-      "  caret-color: %s;"
-      "}"
-      "textview text selection {"
-      "  background-color: %s;"
-      "}"
-      "window.viewmd-main-window scrolledwindow {"
-      "  background-color: %s;"
-      "  border: none;"
-      "}"
-      "window.viewmd-main-window {"
-      "  background-color: %s;"
-      "}"
-      ".viewmd-table-cell {"
-      "  background-color: %s;"
-      "  border-style: solid;"
-      "  border-width: 1px;"
-      "  border-color: %s;"
-      "}"
-      ".viewmd-table-header-cell {"
-      "  background-color: %s;"
-      "}"
-      ".viewmd-table-cell label {"
-      "  color: %s;"
-      "}"
-      ".viewmd-table-cell label:link {"
-      "  color: %s;"
-      "}"
-      ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " {"
-      "  background-color: %s;"
-      "}"
-      ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " label {"
-      "  color: %s;"
-      "}"
-      ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " {"
-      "  background-color: %s;"
-      "}"
-      ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " label {"
-      "  color: %s;"
-      "}",
-      config->font_family, config->font_size, theme->bg, theme->fg, theme->fg,
-      theme->bg, theme->fg, theme->fg, theme->sel_bg, theme->bg, theme->bg,
-      theme->table_bg, theme->table_border, theme->table_header_bg,
-      theme->table_fg, theme->link_fg, theme->search_match_bg,
-      theme->search_match_fg, theme->search_current_bg,
-      theme->search_current_fg);
+static gboolean detect_system_theme_dark(MarkydWindow *self, GdkRGBA *out_bg,
+                                         gboolean *has_bg, GdkRGBA *out_fg,
+                                         gboolean *has_fg) {
+  GtkWidget *text_view =
+      (self && self->editor) ? markyd_editor_get_widget(self->editor) : NULL;
+  GtkStyleContext *tv_ctx =
+      text_view ? gtk_widget_get_style_context(text_view) : NULL;
+  GtkStyleContext *win_ctx =
+      (self && self->window) ? gtk_widget_get_style_context(self->window) : NULL;
+  GdkRGBA bg = {0};
+  GdkRGBA fg = {0};
+  gboolean found_bg = FALSE;
+  gboolean found_fg = FALSE;
 
-  gtk_css_provider_load_from_data(css, css_str, -1, NULL);
+  if (tv_ctx) {
+    gtk_style_context_get_color(tv_ctx, GTK_STATE_FLAG_NORMAL, &fg);
+    if (fg.alpha > 0.01) {
+      found_fg = TRUE;
+    }
+  }
+
+  /* Prefer computed text-view background so themes without optional symbolic
+   * colors (like theme_base_color) still resolve reliably. */
+  if (style_context_get_opaque_bg(tv_ctx, &bg)) {
+    found_bg = TRUE;
+  } else if (tv_ctx &&
+             gtk_style_context_lookup_color(tv_ctx, "theme_base_color", &bg) &&
+             bg.alpha > 0.01) {
+    found_bg = TRUE;
+  } else if (style_context_get_opaque_bg(win_ctx, &bg)) {
+    found_bg = TRUE;
+  } else if (tv_ctx &&
+             gtk_style_context_lookup_color(tv_ctx, "theme_bg_color", &bg) &&
+             bg.alpha > 0.01) {
+    found_bg = TRUE;
+  }
+
+  if (out_bg && found_bg) {
+    *out_bg = bg;
+  }
+  if (has_bg) {
+    *has_bg = found_bg;
+  }
+  if (out_fg && found_fg) {
+    *out_fg = fg;
+  }
+  if (has_fg) {
+    *has_fg = found_fg;
+  }
+
+  if (found_bg) {
+    return rgba_luminance(&bg) < 0.5;
+  }
+  /* If no opaque background could be determined, infer from text luminance. */
+  if (found_fg) {
+    return rgba_luminance(&fg) >= 0.5;
+  }
+  return FALSE;
+}
+
+gboolean markyd_window_is_system_theme_dark(MarkydWindow *self) {
+  if (!self) {
+    return FALSE;
+  }
+  if (self->system_theme_known) {
+    return self->system_theme_is_dark;
+  }
+  return detect_system_theme_dark(self, NULL, NULL, NULL, NULL);
+}
+
+static void on_window_text_view_style_updated(GtkWidget *widget,
+                                              gpointer user_data) {
+  MarkydWindow *self = (MarkydWindow *)user_data;
+  gboolean dark;
+
+  (void)widget;
+  if (!self || self->updating_theme || !config ||
+      !config_is_system_theme(config->theme)) {
+    return;
+  }
+
+  dark = detect_system_theme_dark(self, NULL, NULL, NULL, NULL);
+  if (!self->system_theme_known || dark != self->system_theme_is_dark) {
+    markyd_window_apply_css(self);
+  }
+}
+
+void markyd_window_apply_css(MarkydWindow *self) {
+  const MarkydTheme *resolved;
+  gboolean is_system;
+  gboolean system_dark = TRUE;
+  GdkRGBA sys_bg = {0};
+  GdkRGBA sys_fg = {0};
+  gboolean has_bg = FALSE;
+  gboolean has_fg = FALSE;
+  gchar *css_str;
+
+  if (!self || !config) {
+    return;
+  }
+
+  self->updating_theme = TRUE;
+
+  if (self->css_provider) {
+    gtk_style_context_remove_provider_for_screen(
+        gdk_screen_get_default(), GTK_STYLE_PROVIDER(self->css_provider));
+    g_clear_object(&self->css_provider);
+  }
+
+  is_system = config_is_system_theme(config->theme);
+  if (is_system) {
+    system_dark =
+        detect_system_theme_dark(self, &sys_bg, &has_bg, &sys_fg, &has_fg);
+    self->system_theme_known = TRUE;
+    self->system_theme_is_dark = system_dark;
+  } else {
+    self->system_theme_known = FALSE;
+  }
+
+  resolved = config_resolve_theme(config->theme, system_dark);
+  self->css_provider = gtk_css_provider_new();
+
+  if (is_system) {
+    gchar *table_bg =
+        has_bg ? rgba_to_hex(&sys_bg) : g_strdup(resolved->table_bg);
+    gchar *table_fg =
+        has_fg ? rgba_to_hex(&sys_fg) : g_strdup(resolved->table_fg);
+    css_str = g_strdup_printf(
+        "textview {"
+        "  font-family: '%s', 'Inter', 'Noto Sans', sans-serif;"
+        "  font-size: %dpt;"
+        "  padding: 0px;"
+        "}"
+        "window.viewmd-main-window scrolledwindow {"
+        "  border: none;"
+        "}"
+        ".viewmd-table-cell {"
+        "  background-color: %s;"
+        "  border-style: solid;"
+        "  border-width: 1px;"
+        "  border-color: %s;"
+        "}"
+        ".viewmd-table-header-cell {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell label {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell label:link {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " label {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " label {"
+        "  color: %s;"
+        "}",
+        config->font_family, config->font_size, table_bg, resolved->table_border,
+        resolved->table_header_bg, table_fg, resolved->link_fg,
+        resolved->search_match_bg, resolved->search_match_fg,
+        resolved->search_current_bg, resolved->search_current_fg);
+    g_free(table_bg);
+    g_free(table_fg);
+  } else {
+    css_str = g_strdup_printf(
+        "textview {"
+        "  font-family: '%s', 'Inter', 'Noto Sans', sans-serif;"
+        "  font-size: %dpt;"
+        "  padding: 0px;"
+        "  background-color: %s;"
+        "  color: %s;"
+        "  caret-color: %s;"
+        "}"
+        "textview text {"
+        "  background-color: %s;"
+        "  color: %s;"
+        "  caret-color: %s;"
+        "}"
+        "textview text selection {"
+        "  background-color: %s;"
+        "}"
+        "window.viewmd-main-window scrolledwindow {"
+        "  background-color: %s;"
+        "  border: none;"
+        "}"
+        "window.viewmd-main-window {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell {"
+        "  background-color: %s;"
+        "  border-style: solid;"
+        "  border-width: 1px;"
+        "  border-color: %s;"
+        "}"
+        ".viewmd-table-header-cell {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell label {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell label:link {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_MATCH_CLASS " label {"
+        "  color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " {"
+        "  background-color: %s;"
+        "}"
+        ".viewmd-table-cell." VIEWMD_TABLE_CELL_CURRENT_CLASS " label {"
+        "  color: %s;"
+        "}",
+        config->font_family, config->font_size, resolved->bg, resolved->fg,
+        resolved->fg, resolved->bg, resolved->fg, resolved->fg,
+        resolved->sel_bg, resolved->bg, resolved->bg, resolved->table_bg,
+        resolved->table_border, resolved->table_header_bg, resolved->table_fg,
+        resolved->link_fg, resolved->search_match_bg, resolved->search_match_fg,
+        resolved->search_current_bg, resolved->search_current_fg);
+  }
+
+  gtk_css_provider_load_from_data(self->css_provider, css_str, -1, NULL);
   g_free(css_str);
 
   gtk_style_context_add_provider_for_screen(
-      gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
+      gdk_screen_get_default(), GTK_STYLE_PROVIDER(self->css_provider),
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-  update_search_tag_styles(self, theme->search_match_bg, theme->search_match_fg,
-                           theme->search_current_bg, theme->search_current_fg);
+  update_search_tag_styles(self, resolved->search_match_bg,
+                           resolved->search_match_fg,
+                           resolved->search_current_bg,
+                           resolved->search_current_fg);
+
+  if (self->editor && self->editor->buffer) {
+    markdown_update_theme_tags(self->editor->buffer, system_dark);
+  }
+
+  self->updating_theme = FALSE;
 }
 
 void markyd_window_free(MarkydWindow *self) {
   if (!self)
     return;
+
+  if (self->css_provider) {
+    gtk_style_context_remove_provider_for_screen(
+        gdk_screen_get_default(), GTK_STYLE_PROVIDER(self->css_provider));
+    g_clear_object(&self->css_provider);
+  }
+
+  if (self->editor) {
+    if (self->editor->text_view) {
+      g_signal_handlers_disconnect_by_data(self->editor->text_view, self);
+    }
+    if (self->editor->buffer) {
+      g_signal_handlers_disconnect_by_data(self->editor->buffer, self);
+    }
+  }
 
   if (self->search_matches) {
     g_array_free(self->search_matches, TRUE);
@@ -1037,9 +1246,6 @@ static void apply_live_appearance(MarkydWindow *self) {
     return;
   }
   markyd_window_apply_css(self);
-  if (self->editor && self->editor->buffer) {
-    markdown_update_accent_tags(self->editor->buffer);
-  }
 }
 
 static void on_settings_clicked(GtkButton *button, gpointer user_data) {
@@ -1374,7 +1580,13 @@ static void on_theme_changed(GtkComboBoxText *combo, gpointer user_data) {
 
   g_free(config->theme);
   config->theme = g_strdup(theme_id);
-  config_apply_theme_accents(config, theme_id);
+  if (config_is_system_theme(theme_id) && ctx->window) {
+    markyd_window_apply_css(ctx->window);
+    config_apply_theme_accents(
+        config, ctx->window->system_theme_is_dark ? "dark" : "light");
+  } else {
+    config_apply_theme_accents(config, theme_id);
+  }
 
   ctx->updating_controls = TRUE;
   if (ctx->h1_color_btn) {

@@ -9,8 +9,12 @@
 /* Initialize markdown tags on a text buffer */
 void markdown_init_tags(GtkTextBuffer *buffer);
 
-/* Update accent colors for existing tags (after config changes). */
+/* Update accent and theme colors for existing tags (after config changes). */
 void markdown_update_accent_tags(GtkTextBuffer *buffer);
+
+/* Update theme, syntax, and accent tags for the active theme.
+ * system_is_dark selects the dark or light palette when config->theme is "system". */
+void markdown_update_theme_tags(GtkTextBuffer *buffer, gboolean system_is_dark);
 
 /* Data key set on per-link metadata tags to store resolved URL/href. */
 #define VIEWMD_LINK_URL_DATA "viewmd-link-url"

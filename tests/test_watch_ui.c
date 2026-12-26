@@ -1,4 +1,5 @@
 #include "app.h"
+#include "code_highlight.h"
 #include "config.h"
 #include "editor.h"
 #include "markdown.h"
@@ -997,6 +998,202 @@ static void test_remote_images_opt_in(Fixture *fixture, gconstpointer unused) {
   g_free(log_path);
 }
 
+static void assert_ui_tag_rgba(GtkTextBuffer *buffer, const gchar *tag_name,
+                               const gchar *prop, const gchar *expected_hex) {
+  GtkTextTag *tag =
+      gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(buffer), tag_name);
+  GdkRGBA *actual = NULL;
+  GdkRGBA expected;
+  g_assert_nonnull(tag);
+  g_assert_true(gdk_rgba_parse(&expected, expected_hex));
+  g_object_get(tag, prop, &actual, NULL);
+  g_assert_nonnull(actual);
+  g_assert_true(gdk_rgba_equal(actual, &expected));
+  gdk_rgba_free(actual);
+}
+
+static void assert_widget_bg_rgba(GtkWidget *widget, const gchar *expected_hex) {
+  GtkStyleContext *ctx = gtk_widget_get_style_context(widget);
+  GdkRGBA *actual = NULL;
+  GdkRGBA expected;
+  g_assert_true(gdk_rgba_parse(&expected, expected_hex));
+  gtk_style_context_get(ctx, GTK_STATE_FLAG_NORMAL,
+                        GTK_STYLE_PROPERTY_BACKGROUND_COLOR, &actual, NULL);
+  g_assert_nonnull(actual);
+  g_assert_true(gdk_rgba_equal(actual, &expected));
+  gdk_rgba_free(actual);
+}
+
+static GtkWidget *find_first_table_widget(GtkTextBuffer *buffer) {
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(buffer, &iter, &end);
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      return g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  return NULL;
+}
+
+static void test_theme_tables_code_and_system_live_switch(Fixture *fixture,
+                                                          gconstpointer unused) {
+  (void)unused;
+  MarkydWindow *window = fixture->application->window;
+  MarkydEditor *editor = fixture->application->editor;
+  const MarkydTheme *light = config_lookup_theme("light");
+  const MarkydTheme *dark = config_lookup_theme("dark");
+  const gchar *doc =
+      "# Theme Check\n\n"
+      "Inline `code` and [link](https://example.com).\n\n"
+      "> Block quote\n\n"
+      "```c\n"
+      "static int x = 42;\n"
+      "if (x > 0) return \"ok\";\n"
+      "```\n\n"
+      "| Column | Ref |\n"
+      "| --- | --- |\n"
+      "| Body | [Example](https://example.com) |\n";
+
+  markyd_editor_set_content(editor, doc);
+  pump(150);
+
+  GtkWidget *table = find_first_table_widget(editor->buffer);
+  g_assert_nonnull(table);
+  GtkWidget *header_cell = find_table_cell(table, 0, 0);
+  GtkWidget *body_cell = find_table_cell(table, 1, 0);
+  g_assert_nonnull(header_cell);
+  g_assert_nonnull(body_cell);
+
+  /* 1) Light -> Dark -> Light updates real table CSS and syntax-highlighted code tags. */
+  g_free(config->theme);
+  config->theme = g_strdup("light");
+  markyd_window_apply_css(window);
+  pump(50);
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     light->code_block_bg);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_KW_A, "foreground-rgba",
+                     light->code_kw_a);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_LITERAL, "foreground-rgba",
+                     light->code_literal);
+  assert_widget_bg_rgba(header_cell, light->table_header_bg);
+  assert_widget_bg_rgba(body_cell, light->table_bg);
+
+  g_free(config->theme);
+  config->theme = g_strdup("dark");
+  markyd_window_apply_css(window);
+  pump(50);
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     dark->code_block_bg);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_KW_A, "foreground-rgba",
+                     dark->code_kw_a);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_LITERAL, "foreground-rgba",
+                     dark->code_literal);
+  assert_widget_bg_rgba(header_cell, dark->table_header_bg);
+  assert_widget_bg_rgba(body_cell, dark->table_bg);
+
+  g_free(config->theme);
+  config->theme = g_strdup("light");
+  markyd_window_apply_css(window);
+  pump(50);
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     light->code_block_bg);
+  assert_widget_bg_rgba(header_cell, light->table_header_bg);
+
+  /* 2) System mode: computed text-view colors work even without theme_base_color,
+   *    and live style-updated switches recolor code, syntax, search, and tables. */
+  GtkCssProvider *sim_theme = gtk_css_provider_new();
+  gtk_css_provider_load_from_data(
+      sim_theme,
+      "textview { background-color: #ffffff; color: #1f2328; }",
+      -1, NULL);
+  gtk_style_context_add_provider_for_screen(
+      gdk_screen_get_default(), GTK_STYLE_PROVIDER(sim_theme),
+      GTK_STYLE_PROVIDER_PRIORITY_USER);
+
+  g_free(config->theme);
+  config->theme = g_strdup("system");
+  config_apply_theme_accents(config, "dark");
+  markyd_window_apply_css(window);
+  pump(100);
+
+  g_assert_false(markyd_window_is_system_theme_dark(window));
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     light->code_block_bg);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_KW_A, "foreground-rgba",
+                     light->code_kw_a);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_LITERAL, "foreground-rgba",
+                     light->code_literal);
+  assert_ui_tag_rgba(editor->buffer, "h1", "foreground-rgba", light->h1_color);
+  assert_ui_tag_rgba(editor->buffer, "viewmd_search_match", "background-rgba",
+                     light->search_match_bg);
+  assert_ui_tag_rgba(editor->buffer, "viewmd_search_current", "background-rgba",
+                     light->search_current_bg);
+  assert_widget_bg_rgba(header_cell, light->table_header_bg);
+
+  /* Live switch to dark theme WITHOUT redefining theme_base_color:
+   * must detect dark via computed text-view background and update via style-updated. */
+  gtk_css_provider_load_from_data(
+      sim_theme,
+      "textview { background-color: #181a1f; color: #e6e6e6; }",
+      -1, NULL);
+  pump(150);
+
+  g_assert_true(markyd_window_is_system_theme_dark(window));
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     dark->code_block_bg);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_KW_A, "foreground-rgba",
+                     dark->code_kw_a);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_LITERAL, "foreground-rgba",
+                     dark->code_literal);
+  assert_ui_tag_rgba(editor->buffer, "h1", "foreground-rgba", dark->h1_color);
+  assert_ui_tag_rgba(editor->buffer, "viewmd_search_match", "background-rgba",
+                     dark->search_match_bg);
+  assert_widget_bg_rgba(header_cell, dark->table_header_bg);
+
+  /* Live switch back to light theme triggers style-updated again. */
+  gtk_css_provider_load_from_data(
+      sim_theme,
+      "textview { background-color: #fafafa; color: #1a1d21; }",
+      -1, NULL);
+  pump(150);
+
+  g_assert_false(markyd_window_is_system_theme_dark(window));
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     light->code_block_bg);
+  assert_ui_tag_rgba(editor->buffer, MARKYD_TAG_CODE_KW_A, "foreground-rgba",
+                     light->code_kw_a);
+  assert_widget_bg_rgba(header_cell, light->table_header_bg);
+
+  /* Clean up simulated theme provider. */
+  gtk_style_context_remove_provider_for_screen(
+      gdk_screen_get_default(), GTK_STYLE_PROVIDER(sim_theme));
+  g_object_unref(sim_theme);
+
+  /* 3) Also test GtkSettings gtk-application-prefer-dark-theme live toggle. */
+  GtkSettings *settings = gtk_settings_get_default();
+  gboolean orig_prefer_dark = FALSE;
+  g_object_get(settings, "gtk-application-prefer-dark-theme", &orig_prefer_dark,
+               NULL);
+
+  g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, NULL);
+  pump(150);
+  g_assert_true(markyd_window_is_system_theme_dark(window));
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     dark->code_block_bg);
+
+  g_object_set(settings, "gtk-application-prefer-dark-theme", FALSE, NULL);
+  pump(150);
+  g_assert_false(markyd_window_is_system_theme_dark(window));
+  assert_ui_tag_rgba(editor->buffer, "code_block", "paragraph-background-rgba",
+                     light->code_block_bg);
+
+  g_object_set(settings, "gtk-application-prefer-dark-theme", orig_prefer_dark,
+               NULL);
+  pump(50);
+}
+
 static void test_pending_restore_cleanup(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   MarkydEditor *editor = fixture->application->editor;
@@ -1031,6 +1228,8 @@ int main(int argc, char **argv) {
   ADD_TEST("table-images-render-and-scale", test_table_images_render_and_scale);
   ADD_TEST("table-image-links-and-search", test_table_image_links_and_search);
   ADD_TEST("theme-live-preview", test_theme_live_preview_apply_and_cancel);
+  ADD_TEST("theme-tables-code-system-live",
+           test_theme_tables_code_and_system_live_switch);
   ADD_TEST("inline-images-layout", test_inline_images_layout);
   ADD_TEST("remote-images-opt-in", test_remote_images_opt_in);
   ADD_TEST("pending-restore-cleanup", test_pending_restore_cleanup);

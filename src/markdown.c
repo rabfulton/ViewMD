@@ -4,6 +4,7 @@
 #include "md4c/md4c.h"
 #include "html_entities.h"
 #include "footnotes.h"
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,9 +22,6 @@
 #define TAG_LIST_BULLET "list_bullet"
 #define TAG_LINK "link"
 #define TAG_HRULE "hrule"
-#define TAG_TABLE "table"
-#define TAG_TABLE_HEADER "table_header"
-#define TAG_TABLE_SEPARATOR "table_separator"
 #define TAG_INVISIBLE "invisible"
 #define TAG_FOOTNOTE_REFERENCE VIEWMD_FOOTNOTE_REFERENCE_TAG
 #define TAG_FOOTNOTE_LINK "footnote_link"
@@ -1819,7 +1817,8 @@ static int on_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
 }
 
 void markdown_init_tags(GtkTextBuffer *buffer) {
-  const MarkydTheme *theme = config_lookup_theme(config ? config->theme : NULL);
+  const MarkydTheme *theme =
+      config_resolve_theme(config ? config->theme : NULL, TRUE);
 
   gtk_text_buffer_create_tag(buffer, TAG_INVISIBLE, "invisible", TRUE, NULL);
 
@@ -1847,16 +1846,17 @@ void markdown_init_tags(GtkTextBuffer *buffer) {
       "left-margin", 24, "right-margin", 16, NULL);
 
   gtk_text_buffer_create_tag(buffer, MARKYD_TAG_CODE_KW_A, "family", "Monospace",
-                             "foreground", config->h1_color, "weight",
+                             "foreground", theme->code_kw_a, "weight",
                              PANGO_WEIGHT_BOLD, NULL);
   gtk_text_buffer_create_tag(buffer, MARKYD_TAG_CODE_KW_B, "family", "Monospace",
-                             "foreground", config->h2_color, "weight",
+                             "foreground", theme->code_kw_b, "weight",
                              PANGO_WEIGHT_BOLD, NULL);
   gtk_text_buffer_create_tag(buffer, MARKYD_TAG_CODE_KW_C, "family", "Monospace",
-                             "foreground", config->h3_color, "weight",
+                             "foreground", theme->code_kw_c, "weight",
                              PANGO_WEIGHT_BOLD, NULL);
   gtk_text_buffer_create_tag(buffer, MARKYD_TAG_CODE_LITERAL, "family",
-                             "Monospace", "foreground", config->h3_color, NULL);
+                             "Monospace", "foreground", theme->code_literal,
+                             NULL);
 
   gtk_text_buffer_create_tag(buffer, TAG_QUOTE, "left-margin", 24, "style",
                              PANGO_STYLE_ITALIC, "foreground", theme->quote_fg,
@@ -1874,14 +1874,6 @@ void markdown_init_tags(GtkTextBuffer *buffer) {
                              "pixels-above-lines", 6, "pixels-below-lines", 6,
                              NULL);
 
-  gtk_text_buffer_create_tag(buffer, TAG_TABLE, "family", "Monospace",
-                             "left-margin", 20, "right-margin", 12,
-                             "paragraph-background", theme->code_block_bg, NULL);
-  gtk_text_buffer_create_tag(buffer, TAG_TABLE_HEADER, "family", "Monospace",
-                             "weight", PANGO_WEIGHT_BOLD, "foreground",
-                             config->h1_color, NULL);
-  gtk_text_buffer_create_tag(buffer, TAG_TABLE_SEPARATOR, "family", "Monospace",
-                             "foreground", theme->hrule_fg, NULL);
   /* Defined after heading tags so references stay small inside headings too. */
   gtk_text_buffer_create_tag(buffer, TAG_FOOTNOTE_REFERENCE, "scale", 0.65,
                              "rise", 4 * PANGO_SCALE, NULL);
@@ -1890,10 +1882,42 @@ void markdown_init_tags(GtkTextBuffer *buffer) {
                              NULL);
 }
 
-void markdown_update_accent_tags(GtkTextBuffer *buffer) {
+static void set_tag(GtkTextTagTable *table, const gchar *name,
+                    const gchar *first_prop, ...) G_GNUC_NULL_TERMINATED;
+
+static void set_tag(GtkTextTagTable *table, const gchar *name,
+                    const gchar *first_prop, ...) {
+  GtkTextTag *tag = gtk_text_tag_table_lookup(table, name);
+  va_list args;
+
+  if (!tag) {
+    return;
+  }
+
+  va_start(args, first_prop);
+  g_object_set_valist(G_OBJECT(tag), first_prop, args);
+  va_end(args);
+}
+
+static const gchar *resolve_accent_color(const gchar *configured,
+                                         const gchar *active_default,
+                                         const gchar *opposite_default,
+                                         gboolean is_system) {
+  if (!configured || configured[0] == '\0') {
+    return active_default;
+  }
+  if (is_system && opposite_default &&
+      g_ascii_strcasecmp(configured, opposite_default) == 0) {
+    return active_default;
+  }
+  return configured;
+}
+
+void markdown_update_theme_tags(GtkTextBuffer *buffer, gboolean system_is_dark) {
   GtkTextTagTable *table;
-  GtkTextTag *tag;
   const MarkydTheme *theme;
+  const MarkydTheme *opposite = NULL;
+  gboolean is_system;
 
   if (!buffer || !config) {
     return;
@@ -1904,79 +1928,50 @@ void markdown_update_accent_tags(GtkTextBuffer *buffer) {
     return;
   }
 
-  theme = config_lookup_theme(config->theme);
+  is_system = config_is_system_theme(config->theme);
+  theme = config_resolve_theme(config->theme, system_is_dark);
+  if (is_system) {
+    opposite = config_lookup_theme(system_is_dark ? "light" : "dark");
+  }
 
-  tag = gtk_text_tag_table_lookup(table, TAG_H1);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h1_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_H2);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h2_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_H3);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h3_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_LIST_BULLET);
-  if (tag) {
-    g_object_set(tag, "foreground", config->list_bullet_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_A);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h1_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_B);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h2_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_KW_C);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h3_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, MARKYD_TAG_CODE_LITERAL);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h3_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_TABLE_HEADER);
-  if (tag) {
-    g_object_set(tag, "foreground", config->h1_color, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_CODE);
-  if (tag) {
-    g_object_set(tag, "background", theme->code_bg, "foreground",
-                 theme->code_fg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_CODE_BLOCK);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->code_block_fg,
-                 "paragraph-background", theme->code_block_bg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_QUOTE);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->quote_fg, "paragraph-background",
-                 theme->quote_bg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_LINK);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->link_fg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_FOOTNOTE_LINK);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->link_fg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_HRULE);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->hrule_fg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_TABLE);
-  if (tag) {
-    g_object_set(tag, "paragraph-background", theme->code_block_bg, NULL);
-  }
-  tag = gtk_text_tag_table_lookup(table, TAG_TABLE_SEPARATOR);
-  if (tag) {
-    g_object_set(tag, "foreground", theme->hrule_fg, NULL);
-  }
+  set_tag(table, TAG_H1, "foreground",
+          resolve_accent_color(config->h1_color, theme->h1_color,
+                               opposite ? opposite->h1_color : NULL, is_system),
+          NULL);
+  set_tag(table, TAG_H2, "foreground",
+          resolve_accent_color(config->h2_color, theme->h2_color,
+                               opposite ? opposite->h2_color : NULL, is_system),
+          NULL);
+  set_tag(table, TAG_H3, "foreground",
+          resolve_accent_color(config->h3_color, theme->h3_color,
+                               opposite ? opposite->h3_color : NULL, is_system),
+          NULL);
+  set_tag(table, TAG_LIST_BULLET, "foreground",
+          resolve_accent_color(config->list_bullet_color,
+                               theme->list_bullet_color,
+                               opposite ? opposite->list_bullet_color : NULL,
+                               is_system),
+          NULL);
+
+  set_tag(table, TAG_CODE, "background", theme->code_bg, "foreground",
+          theme->code_fg, NULL);
+  set_tag(table, TAG_CODE_BLOCK, "foreground", theme->code_block_fg,
+          "paragraph-background", theme->code_block_bg, NULL);
+  set_tag(table, MARKYD_TAG_CODE_KW_A, "foreground", theme->code_kw_a, NULL);
+  set_tag(table, MARKYD_TAG_CODE_KW_B, "foreground", theme->code_kw_b, NULL);
+  set_tag(table, MARKYD_TAG_CODE_KW_C, "foreground", theme->code_kw_c, NULL);
+  set_tag(table, MARKYD_TAG_CODE_LITERAL, "foreground", theme->code_literal,
+          NULL);
+
+  set_tag(table, TAG_QUOTE, "foreground", theme->quote_fg,
+          "paragraph-background", theme->quote_bg, NULL);
+  set_tag(table, TAG_LINK, "foreground", theme->link_fg, NULL);
+  set_tag(table, TAG_FOOTNOTE_LINK, "foreground", theme->link_fg, NULL);
+  set_tag(table, TAG_HRULE, "foreground", theme->hrule_fg, NULL);
+}
+
+void markdown_update_accent_tags(GtkTextBuffer *buffer) {
+  markdown_update_theme_tags(buffer, TRUE);
 }
 
 static gfloat align_to_xalign(MD_ALIGN align) {

@@ -28,6 +28,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#E06C75",
         .code_block_bg = "#2C313A",
         .code_block_fg = "#ABB2BF",
+        .code_kw_a = "#61AFEF",
+        .code_kw_b = "#C97FE0",
+        .code_kw_c = "#E5C07B",
+        .code_literal = "#98C379",
         .quote_bg = "#2C313A",
         .quote_fg = "#98A1B0",
         .link_fg = "#61AFEF",
@@ -55,6 +59,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#C92A42",
         .code_block_bg = "#F6F8FA",
         .code_block_fg = "#24292F",
+        .code_kw_a = "#0969DA",
+        .code_kw_b = "#8250DF",
+        .code_kw_c = "#9A6700",
+        .code_literal = "#116329",
         .quote_bg = "#F6F8FA",
         .quote_fg = "#57606A",
         .link_fg = "#0969DA",
@@ -82,6 +90,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#FF944D",
         .code_block_bg = "#00242A",
         .code_block_fg = "#D6E8EA",
+        .code_kw_a = "#FE6700",
+        .code_kw_b = "#4FD1C5",
+        .code_kw_c = "#FFB36B",
+        .code_literal = "#8FE388",
         .quote_bg = "#002D35",
         .quote_fg = "#9AC0C7",
         .link_fg = "#FF8533",
@@ -109,6 +121,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#E2B76B",
         .code_block_bg = "#0C1611",
         .code_block_fg = "#CFE0D5",
+        .code_kw_a = "#74D69D",
+        .code_kw_b = "#D9B36C",
+        .code_kw_c = "#7EC4B6",
+        .code_literal = "#B7E394",
         .quote_bg = "#17271F",
         .quote_fg = "#92B39E",
         .link_fg = "#6FCF97",
@@ -136,6 +152,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#A63D2F",
         .code_block_bg = "#EEE7D9",
         .code_block_fg = "#362F27",
+        .code_kw_a = "#9C4221",
+        .code_kw_b = "#2E6659",
+        .code_kw_c = "#7D5A1E",
+        .code_literal = "#3A6B35",
         .quote_bg = "#EFE9DC",
         .quote_fg = "#6E6254",
         .link_fg = "#245D78",
@@ -163,6 +183,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#EBCB8B",
         .code_block_bg = "#1E222B",
         .code_block_fg = "#D8DEE9",
+        .code_kw_a = "#88C0D0",
+        .code_kw_b = "#B48EAD",
+        .code_kw_c = "#EBCB8B",
+        .code_literal = "#A3BE8C",
         .quote_bg = "#2A303C",
         .quote_fg = "#96A3B8",
         .link_fg = "#88C0D0",
@@ -190,6 +214,10 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#F0A6B8",
         .code_block_bg = "#15101A",
         .code_block_fg = "#D7CDE0",
+        .code_kw_a = "#E89B82",
+        .code_kw_b = "#C59CE8",
+        .code_kw_c = "#E5C585",
+        .code_literal = "#9AD6B0",
         .quote_bg = "#231B2B",
         .quote_fg = "#A695B5",
         .link_fg = "#E39E8C",
@@ -217,8 +245,12 @@ static const MarkydTheme built_in_themes[] = {
         .code_fg = "#E06C75",
         .code_block_bg = "#2C313A",
         .code_block_fg = "#ABB2BF",
+        .code_kw_a = "#61AFEF",
+        .code_kw_b = "#C97FE0",
+        .code_kw_c = "#E5C07B",
+        .code_literal = "#98C379",
         .quote_bg = "#2C313A",
-        .quote_fg = "#5C6370",
+        .quote_fg = "#98A1B0",
         .link_fg = "#61AFEF",
         .hrule_fg = "#5C6370",
         .h1_color = "#61AFEF",
@@ -244,6 +276,18 @@ const MarkydTheme *config_lookup_theme(const gchar *id) {
     }
   }
   return &built_in_themes[0];
+}
+
+gboolean config_is_system_theme(const gchar *id) {
+  return g_strcmp0(id, "system") == 0;
+}
+
+const MarkydTheme *config_resolve_theme(const gchar *id,
+                                        gboolean system_is_dark) {
+  if (config_is_system_theme(id)) {
+    return config_lookup_theme(system_is_dark ? "dark" : "light");
+  }
+  return config_lookup_theme(id);
 }
 
 void config_apply_theme_accents(MarkydConfig *cfg, const gchar *theme_id) {

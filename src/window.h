@@ -25,6 +25,10 @@ typedef struct _MarkydWindow {
   GArray *search_matches;
   gint search_current_index;
   gdouble zoom_accumulator;
+  GtkCssProvider *css_provider;
+  gboolean system_theme_known;
+  gboolean system_theme_is_dark;
+  gboolean updating_theme;
 } MarkydWindow;
 
 /* Lifecycle */
@@ -39,5 +43,6 @@ gboolean markyd_window_is_visible(MarkydWindow *win);
 
 /* Styling */
 void markyd_window_apply_css(MarkydWindow *win);
+gboolean markyd_window_is_system_theme_dark(MarkydWindow *win);
 
 #endif /* MARKYD_WINDOW_H */
