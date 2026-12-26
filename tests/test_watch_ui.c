@@ -1194,6 +1194,104 @@ static void test_theme_tables_code_and_system_live_switch(Fixture *fixture,
   pump(50);
 }
 
+static void test_table_line_wrap_and_resize(Fixture *fixture,
+                                            gconstpointer unused) {
+  (void)unused;
+  MarkydEditor *editor = fixture->application->editor;
+  GtkWidget *win = fixture->application->window->window;
+
+  const gchar *doc =
+      "## Description Table\n\n"
+      "| Flag | Description |\n"
+      "| :--- | ---: |\n"
+      "| `--verbose` | This is a long description that explains how verbose logging works across multiple subsystems and should wrap cleanly to fit the window width without forcing horizontal scrolling. |\n"
+      "| `--url` | https://example.com/very/long/unbroken/path/segment/for/testing/word_char_wrapping_behavior |\n\n"
+      "## Small Table\n\n"
+      "| A | B |\n"
+      "| :---: | --- |\n"
+      "| 1 | 2 |\n\n"
+      "## Dense Table\n\n"
+      "| ColOneHeader | ColTwoHeader | ColThreeHdr | ColFourHdr | ColFiveHdr | ColSixHeader | ColSevenHdr | ColEightHdr |\n"
+      "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+      "| Long value one here | Long value two here | Long value three here | Long value four here | Long value five here | Long value six here | Long value seven here | Long value eight here |\n";
+
+  gtk_window_resize(GTK_WINDOW(win), 600, 700);
+  markyd_editor_set_content(editor, doc);
+  pump(300);
+
+  /* Collect all 3 table widgets in document order. */
+  GtkTextIter iter, end;
+  gtk_text_buffer_get_bounds(editor->buffer, &iter, &end);
+  GPtrArray *tables = g_ptr_array_new();
+  while (!gtk_text_iter_equal(&iter, &end)) {
+    GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
+    if (anchor && g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA)) {
+      GtkWidget *table = g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+      g_assert_nonnull(table);
+      g_ptr_array_add(tables, table);
+    }
+    gtk_text_iter_forward_char(&iter);
+  }
+  g_assert_cmpuint(tables->len, ==, 3);
+
+  GtkWidget *desc_table = g_ptr_array_index(tables, 0);
+  GtkWidget *small_table = g_ptr_array_index(tables, 1);
+  GtkWidget *dense_table = g_ptr_array_index(tables, 2);
+
+  /* 1) Wide 2-column table fits inside the 600px window and wraps cleanly. */
+  GtkAllocation desc_600;
+  gtk_widget_get_allocation(desc_table, &desc_600);
+  g_assert_cmpint(desc_600.width, <=, 580);
+  g_assert_cmpint(desc_600.width, >, 400);
+
+  GtkWidget *flag_cell = find_table_cell(desc_table, 1, 0);
+  GtkWidget *desc_cell = find_table_cell(desc_table, 1, 1);
+  g_assert_nonnull(flag_cell);
+  g_assert_nonnull(desc_cell);
+  GtkAllocation flag_alloc, desc_cell_alloc;
+  gtk_widget_get_allocation(flag_cell, &flag_alloc);
+  gtk_widget_get_allocation(desc_cell, &desc_cell_alloc);
+  /* Narrow column stays compact instead of taking 50% of the table width. */
+  g_assert_cmpint(flag_alloc.width, <, 180);
+  g_assert_cmpint(desc_cell_alloc.width, >, flag_alloc.width * 2);
+
+  GtkWidget *desc_label = gtk_bin_get_child(GTK_BIN(desc_cell));
+  g_assert_true(GTK_IS_LABEL(desc_label));
+  g_assert_true(gtk_label_get_line_wrap(GTK_LABEL(desc_label)));
+  g_assert_cmpint(gtk_label_get_justify(GTK_LABEL(desc_label)), ==, GTK_JUSTIFY_RIGHT);
+  g_assert_cmpint(pango_layout_get_line_count(gtk_label_get_layout(GTK_LABEL(desc_label))), >=, 2);
+
+  /* 2) Narrowing the window to 400px wraps further (smaller width, taller height). */
+  gtk_window_resize(GTK_WINDOW(win), 400, 700);
+  pump(300);
+  GtkAllocation desc_400;
+  gtk_widget_get_allocation(desc_table, &desc_400);
+  g_assert_cmpint(desc_400.width, <, desc_600.width);
+  g_assert_cmpint(desc_400.width, <=, 380);
+  g_assert_cmpint(desc_400.height, >, desc_600.height);
+
+  /* 3) Dense 8-column table respects minimum column floor instead of crushing. */
+  GtkAllocation dense_400;
+  gtk_widget_get_allocation(dense_table, &dense_400);
+  g_assert_cmpint(dense_400.width, >, 450);
+
+  /* 4) Widening the window to 1200px un-wraps (wider, shorter) while small table stays compact. */
+  gtk_window_resize(GTK_WINDOW(win), 1200, 700);
+  pump(300);
+  GtkAllocation desc_1200, small_1200;
+  gtk_widget_get_allocation(desc_table, &desc_1200);
+  gtk_widget_get_allocation(small_table, &small_1200);
+  g_assert_cmpint(desc_1200.width, >, desc_600.width);
+  g_assert_cmpint(desc_1200.height, <, desc_600.height);
+  g_assert_cmpint(small_1200.width, <, 200);
+
+  GtkWidget *center_cell = find_table_cell(small_table, 0, 0);
+  GtkWidget *center_label = gtk_bin_get_child(GTK_BIN(center_cell));
+  g_assert_cmpint(gtk_label_get_justify(GTK_LABEL(center_label)), ==, GTK_JUSTIFY_CENTER);
+
+  g_ptr_array_free(tables, TRUE);
+}
+
 static void test_pending_restore_cleanup(Fixture *fixture, gconstpointer unused) {
   (void)unused;
   MarkydEditor *editor = fixture->application->editor;
@@ -1227,6 +1325,7 @@ int main(int argc, char **argv) {
   ADD_TEST("footnote-superscript-zoom", test_footnote_superscript_zoom);
   ADD_TEST("table-images-render-and-scale", test_table_images_render_and_scale);
   ADD_TEST("table-image-links-and-search", test_table_image_links_and_search);
+  ADD_TEST("table-line-wrap-and-resize", test_table_line_wrap_and_resize);
   ADD_TEST("theme-live-preview", test_theme_live_preview_apply_and_cancel);
   ADD_TEST("theme-tables-code-system-live",
            test_theme_tables_code_and_system_live_switch);

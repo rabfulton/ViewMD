@@ -75,4 +75,9 @@ void markdown_apply_tags(GtkTextBuffer *buffer, const gchar *source);
 /* Build a GTK widget for a table anchor, or NULL if not a table anchor. */
 GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor);
 
+/* Constrain a table widget's maximum natural width so cell text wraps to the
+ * viewport. Pass <= 0 for unconstrained natural width. */
+void markdown_table_widget_set_max_width(GtkWidget *table_widget,
+                                         gint max_width);
+
 #endif /* MARKYD_MARKDOWN_H */

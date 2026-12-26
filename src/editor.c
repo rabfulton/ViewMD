@@ -258,6 +258,33 @@ static gint get_image_max_width(MarkydEditor *self) {
   return MAX(width, 64);
 }
 
+static gint get_table_max_width(MarkydEditor *self) {
+  GtkAllocation alloc;
+  gint width = 0;
+
+  if (!self || !self->text_view) {
+    return 0;
+  }
+
+  if (self->scroll_parent) {
+    gtk_widget_get_allocation(self->scroll_parent, &alloc);
+    if (alloc.width > 1) {
+      width = alloc.width;
+    }
+  }
+  if (width <= 1) {
+    gtk_widget_get_allocation(self->text_view, &alloc);
+    width = alloc.width;
+  }
+  if (width <= 1) {
+    return 0;
+  }
+
+  width = width - gtk_text_view_get_left_margin(GTK_TEXT_VIEW(self->text_view)) -
+          gtk_text_view_get_right_margin(GTK_TEXT_VIEW(self->text_view)) - 24;
+  return MAX(width, 64);
+}
+
 static gint get_table_image_max_width(MarkydEditor *self, guint col_count,
                                       guint images_in_cell) {
   gint doc_width = get_image_max_width(self);
@@ -381,6 +408,7 @@ static void refresh_image_widget_scales(MarkydEditor *self) {
   }
 
   max_width = get_image_max_width(self);
+  gint table_max_width = get_table_max_width(self);
   gtk_text_buffer_get_bounds(self->buffer, &iter, &end);
   while (!gtk_text_iter_equal(&iter, &end)) {
     GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
@@ -395,6 +423,9 @@ static void refresh_image_widget_scales(MarkydEditor *self) {
                g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_ANCHOR_DATA) != NULL) {
       GtkWidget *table =
           g_object_get_data(G_OBJECT(anchor), VIEWMD_TABLE_WIDGET_DATA);
+      if (table) {
+        markdown_table_widget_set_max_width(table, table_max_width);
+      }
       GPtrArray *table_images =
           table ? g_object_get_data(G_OBJECT(table), VIEWMD_TABLE_IMAGE_WIDGETS_DATA)
                 : NULL;
@@ -1021,6 +1052,7 @@ static void render_table_widgets(MarkydEditor *self) {
     return;
   }
 
+  gint table_max_width = get_table_max_width(self);
   gtk_text_buffer_get_bounds(self->buffer, &iter, &end);
   while (!gtk_text_iter_equal(&iter, &end)) {
     GtkTextChildAnchor *anchor = gtk_text_iter_get_child_anchor(&iter);
@@ -1031,6 +1063,7 @@ static void render_table_widgets(MarkydEditor *self) {
       if (!table) {
         table = markdown_create_table_widget(anchor);
         if (table) {
+          markdown_table_widget_set_max_width(table, table_max_width);
           GPtrArray *table_images = g_ptr_array_new();
           populate_table_widgets(table, self, table_images);
           if (table_images->len > 0) {

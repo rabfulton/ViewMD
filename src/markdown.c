@@ -1971,16 +1971,139 @@ static GtkAlign align_to_gtk_align(MD_ALIGN align) {
   }
 }
 
+static GtkJustification align_to_justification(MD_ALIGN align) {
+  switch (align) {
+  case MD_ALIGN_RIGHT:
+    return GTK_JUSTIFY_RIGHT;
+  case MD_ALIGN_CENTER:
+    return GTK_JUSTIFY_CENTER;
+  case MD_ALIGN_LEFT:
+  case MD_ALIGN_DEFAULT:
+  default:
+    return GTK_JUSTIFY_LEFT;
+  }
+}
+
+#define VIEWMD_TYPE_TABLE_WRAPPER (viewmd_table_wrapper_get_type())
+G_DECLARE_FINAL_TYPE(ViewmdTableWrapper, viewmd_table_wrapper, VIEWMD,
+                     TABLE_WRAPPER, GtkBin)
+
+struct _ViewmdTableWrapper {
+  GtkBin parent_instance;
+  gint max_width;
+};
+
+G_DEFINE_TYPE(ViewmdTableWrapper, viewmd_table_wrapper, GTK_TYPE_BIN)
+
+static GtkSizeRequestMode
+viewmd_table_wrapper_get_request_mode(GtkWidget *widget) {
+  (void)widget;
+  return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void viewmd_table_wrapper_get_preferred_width(GtkWidget *widget,
+                                                     gint *minimum_width,
+                                                     gint *natural_width) {
+  ViewmdTableWrapper *self = VIEWMD_TABLE_WRAPPER(widget);
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  gint min_w = 0;
+  gint nat_w = 0;
+  gint target_w = 0;
+
+  if (child && gtk_widget_get_visible(child)) {
+    gtk_widget_get_preferred_width(child, &min_w, &nat_w);
+    target_w = nat_w;
+    if (self->max_width > 0) {
+      target_w = MIN(nat_w, MAX(min_w, self->max_width));
+    }
+  }
+
+  if (minimum_width) {
+    *minimum_width = target_w;
+  }
+  if (natural_width) {
+    *natural_width = target_w;
+  }
+}
+
+static void viewmd_table_wrapper_get_preferred_height_for_width(
+    GtkWidget *widget, gint width, gint *minimum_height, gint *natural_height) {
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  gint min_h = 0;
+  gint nat_h = 0;
+
+  if (child && gtk_widget_get_visible(child)) {
+    gtk_widget_get_preferred_height_for_width(child, width, &min_h, &nat_h);
+  }
+
+  if (minimum_height) {
+    *minimum_height = min_h;
+  }
+  if (natural_height) {
+    *natural_height = nat_h;
+  }
+}
+
+static void viewmd_table_wrapper_get_preferred_height(GtkWidget *widget,
+                                                      gint *minimum_height,
+                                                      gint *natural_height) {
+  gint target_w = 0;
+  viewmd_table_wrapper_get_preferred_width(widget, &target_w, NULL);
+  viewmd_table_wrapper_get_preferred_height_for_width(
+      widget, target_w, minimum_height, natural_height);
+}
+
+static void viewmd_table_wrapper_size_allocate(GtkWidget *widget,
+                                               GtkAllocation *allocation) {
+  GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
+  gtk_widget_set_allocation(widget, allocation);
+  if (child && gtk_widget_get_visible(child)) {
+    gtk_widget_size_allocate(child, allocation);
+  }
+}
+
+static void viewmd_table_wrapper_class_init(ViewmdTableWrapperClass *klass) {
+  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
+  widget_class->get_request_mode = viewmd_table_wrapper_get_request_mode;
+  widget_class->get_preferred_width = viewmd_table_wrapper_get_preferred_width;
+  widget_class->get_preferred_height = viewmd_table_wrapper_get_preferred_height;
+  widget_class->get_preferred_height_for_width =
+      viewmd_table_wrapper_get_preferred_height_for_width;
+  widget_class->size_allocate = viewmd_table_wrapper_size_allocate;
+}
+
+static void viewmd_table_wrapper_init(ViewmdTableWrapper *self) {
+  gtk_widget_set_has_window(GTK_WIDGET(self), FALSE);
+  self->max_width = 0;
+}
+
+void markdown_table_widget_set_max_width(GtkWidget *table_widget,
+                                         gint max_width) {
+  if (!table_widget || !VIEWMD_IS_TABLE_WRAPPER(table_widget)) {
+    return;
+  }
+  ViewmdTableWrapper *self = VIEWMD_TABLE_WRAPPER(table_widget);
+  gint clamped = MAX(max_width, 0);
+  if (self->max_width != clamped) {
+    self->max_width = clamped;
+    gtk_widget_queue_resize(table_widget);
+  }
+}
+
 static GtkWidget *create_table_label(const gchar *text, gboolean is_header,
                                      MD_ALIGN align) {
   GtkWidget *label = gtk_label_new(NULL);
   const gchar *content = text ? text : "";
+  const gchar *plain;
+  glong plain_len;
 
   gtk_style_context_add_class(gtk_widget_get_style_context(label),
                               "viewmd-table-label");
   gtk_label_set_xalign(GTK_LABEL(label), align_to_xalign(align));
   gtk_label_set_yalign(GTK_LABEL(label), 0.5f);
-  gtk_label_set_line_wrap(GTK_LABEL(label), FALSE);
+  gtk_label_set_justify(GTK_LABEL(label), align_to_justification(align));
+  gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_selectable(GTK_LABEL(label), FALSE);
 
   if (is_header && content[0] != '\0') {
@@ -1989,6 +2112,14 @@ static GtkWidget *create_table_label(const gchar *text, gboolean is_header,
     g_free(markup);
   } else {
     gtk_label_set_markup(GTK_LABEL(label), content);
+  }
+
+  /* Keep a modest minimum width floor so dense many-column tables scroll
+   * horizontally instead of collapsing into unreadable 1-character columns. */
+  plain = gtk_label_get_text(GTK_LABEL(label));
+  plain_len = plain ? g_utf8_strlen(plain, -1) : 0;
+  if (plain_len > 0) {
+    gtk_label_set_width_chars(GTK_LABEL(label), (gint)MIN(plain_len, 10));
   }
 
   return label;
@@ -2043,7 +2174,7 @@ GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor) {
     return NULL;
   }
 
-  wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  wrapper = g_object_new(VIEWMD_TYPE_TABLE_WRAPPER, NULL);
   gtk_style_context_add_class(gtk_widget_get_style_context(wrapper),
                               "viewmd-table");
   gtk_widget_set_halign(wrapper, GTK_ALIGN_START);
@@ -2058,7 +2189,7 @@ GtkWidget *markdown_create_table_widget(GtkTextChildAnchor *anchor) {
   gtk_widget_set_margin_end(grid, 8);
   gtk_grid_set_row_spacing(GTK_GRID(grid), 0);
   gtk_grid_set_column_spacing(GTK_GRID(grid), 0);
-  gtk_box_pack_start(GTK_BOX(wrapper), grid, TRUE, TRUE, 0);
+  gtk_container_add(GTK_CONTAINER(wrapper), grid);
 
   for (guint r = 0; r < table->rows->len; r++) {
     ViewmdTableRow *row = g_ptr_array_index(table->rows, r);
